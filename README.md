@@ -1,11 +1,26 @@
-# OmniClipper (`omni-clipper` / `oclip`)
+# OmniClipper · 全平台 AI 剪藏与双知识库归档引擎
 
-**零额外大模型 API 费用 · 10 大内容源提取 · 100% 逐字稿门禁校验 · Obsidian & 飞书知识库双端归档（CLI + Stdio MCP + 薄 Skill 一体化开源包）**
+**一句话把「公众号 · 小红书 · 抖音 · 视频号 · B站 · YouTube · 知乎 · 微博 · 播客 · 网页」变成 Obsidian 与飞书知识库里的结构化笔记。**
 
-OmniClipper 是一个专为本地 AI Agent 生态（Antigravity、DeepSeek Harness、WorkBuddy、Claude Code、Claude Desktop、Cursor、Codex）设计的智能剪藏引擎：
-- **确定性脏活全在本地完成**：反爬渲染、防盗链原图并发下载（`asset://` 占位符）、macOS 原生 Apple Vision 离线卡片 OCR、平台原生字幕快通道、本地 Whisper 语音转写（Apple Silicon 自动启用 MLX GPU 加速，跨平台回退 `faster-whisper`）、100% 源段覆盖校验与知识库落盘。
-- **语义总结与自然语言路由交给宿主 Agent 自身**：直接复用你当前正在使用的 AI Agent 大模型完成摘要提炼、语义去尾噪、纯净排版与目录匹配，**无需额外配置 OpenAI / Groq / Firecrawl 等任何付费 API Key**。
-- **隐私安全红线**：绝不读取个人 Chrome / Safari / Edge 日常浏览器的隐私 Cookie 库；强登录平台均通过 `~/.omni-clipper/profiles/<platform>/` 独立隔离浏览器按需扫码一次。
+- **零额外 API 账单**：本地负责抓正文、下防盗链原图、跑 Apple Vision 离线 OCR 与 Whisper 语音转写；总结与排版直接复用你当前正在对话的 AI Agent（Claude Code / Cursor / Antigravity / DeepSeek Harness / WorkBuddy / Codex）。
+- **逐字稿 100% 不漏一字**：支持按指令切换「仅总结 / 含逐字稿」；独创 `append_source_transcript` 本地拼接与字符级归一化校验器，彻底终结大模型重抄长视频逐字稿时的偷懒删减与截断。
+- **隐私零妥协**：绝不读取个人 Chrome / Safari 日常浏览器 Cookie，所有受限平台均在 `~/.omni-clipper/profiles/` 独立隔离环境按需扫码。
+
+---
+
+## 你在对话框里怎么说 → 知识库里拿到什么
+
+### 场景 1：微信公众号 / 知乎深度长文
+> **你说**：`用 omni-clipper 把这篇公众号剪藏进 Obsidian：https://mp.weixin.qq.com/s/...`  
+> **拿到**：YAML Frontmatter 元数据 + 一句话核心结论与编号要点 + 去除文末拉票广告的**零删改纯净原文** + 自动下载到 `_assets/` 的高清防盗链配图。
+
+### 场景 2：小红书 9 图干货卡片
+> **你说**：`用 omni-clipper 剪藏这条小红书图文到飞书知识库：http://xhslink.cn/...`  
+> **拿到**：保留 `xsec_token` 抓取全部高清原图 → 自动调用 **macOS 原生 Apple Vision 离线识别每张卡片上的文字** 并融合进笔记正文 → 连文带图原生上传至飞书文档。
+
+### 场景 3：2 小时小宇宙播客 / B 站硬核长视频
+> **你说**：`用 omni-clipper 提取这期播客的总结和完整逐字稿，放进 Obsidian 的「播客笔记」目录：https://www.xiaoyuzhoufm.com/episode/...`  
+> **拿到**：`摘要` + 带 `[MM:SS]` 锚点的 `亮点汇总` + `#关键词` + `分段章节总结` + **经 100% 源段门禁校验的完整逐字稿**（如果只想看精华，加一句“只要总结不要逐字稿”即可秒切 `summary_only` 模式）。
 
 ---
 
