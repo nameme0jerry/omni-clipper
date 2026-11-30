@@ -1,4 +1,4 @@
-# OmniClipper · 全平台 AI 剪藏与双知识库归档引擎
+# OmniClipper · 全平台 AI 剪藏
 
 **一句话把「公众号 · 小红书 · 抖音 · 视频号 · B站 · YouTube · 知乎 · 微博 · 播客 · 网页」变成 Obsidian 与飞书知识库里的结构化笔记。**
 
