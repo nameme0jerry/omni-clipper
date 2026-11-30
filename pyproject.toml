@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=64.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omni-clipper"
+version = "0.1.0"
+description = "Agent-native omni-platform web, social, podcast, and video clipper with verified transcripts and Obsidian/Feishu Wiki archiving (CLI + MCP + Skill)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Utilities",
+]
+authors = [
+  { name = "OmniClipper Contributors" }
+]
+keywords = [
+  "mcp",
+  "clipper",
+  "markdown",
+  "obsidian",
+  "feishu",
+  "lark",
+  "whisper",
+  "wechat",
+  "xiaohongshu",
+  "bilibili",
+  "youtube",
+  "douyin",
+  "podcast"
+]
+dependencies = [
+  "httpx>=0.24.0",
+  "beautifulsoup4>=4.11.0",
+  "lxml>=4.9.0",
+  "PyYAML>=6.0",
+  "playwright>=1.40.0",
+  "faster-whisper>=1.0.0",
+  "yt-dlp>=2024.8.0",
+]
+
+[project.optional-dependencies]
+mlx = [
+  "mlx-whisper>=0.4.0; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.10'",
+]
+ocr = [
+  "rapidocr-onnxruntime>=1.3.0; sys_platform != 'darwin'",
+]
+dev = [
+  "pytest>=7.4.0",
+]
+
+[project.scripts]
+omni-clipper = "omni_clipper.cli:main"
+oclip = "omni_clipper.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+omni_clipper = [
+  "resources/skill_template/*.md",
+  "ocr/*.m",
+]

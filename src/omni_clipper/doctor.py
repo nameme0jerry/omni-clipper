@@ -1,0 +1,141 @@
+"""Environment, hardware acceleration, isolated login profiles, and sink diagnostics."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import platform as py_platform
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from .agent_installer import resolve_server_launch_command
+from .browser_profile import find_system_chrome, list_profile_statuses
+from .config import config_path, get_clipper_home, load_config
+from .ocr.dispatcher import probe_ocr_backend
+from .sinks.feishu_sink import check_feishu_status
+
+
+def _has_module(mod_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except Exception:
+        return False
+
+
+def _find_mlx_whisper() -> Optional[str]:
+    if _has_module("mlx_whisper"):
+        return f"python:{sys.executable}"
+    which_mlx = shutil.which("mlx_whisper")
+    if which_mlx:
+        return which_mlx
+    uv_tool_bin = Path.home() / ".local" / "share" / "uv" / "tools" / "mlx-whisper" / "bin" / "mlx_whisper"
+    if uv_tool_bin.is_file():
+        return str(uv_tool_bin)
+    local_bin = Path.home() / ".local" / "bin" / "mlx_whisper"
+    if local_bin.is_file():
+        return str(local_bin)
+    return None
+
+
+def run_doctor(*, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Inspect runtime readiness across dependencies, hardware engines, profiles, and knowledge bases."""
+    base_home = home or get_clipper_home()
+    cfg = load_config(base_home)
+
+    is_apple_silicon = sys.platform == "darwin" and py_platform.machine().lower() in ("arm64", "aarch64")
+    mlx_loc = _find_mlx_whisper() if is_apple_silicon else None
+    has_faster_whisper = _has_module("faster_whisper")
+    ocr_id, ocr_desc = probe_ocr_backend(base_home)
+
+    yt_dlp_bin = shutil.which("yt-dlp") or ("python-module:yt_dlp" if _has_module("yt_dlp") else None)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    bili_bin = shutil.which("bili")
+
+    pw_installed = _has_module("playwright")
+    chrome_bin = find_system_chrome()
+
+    # Obsidian readiness
+    obs_root = cfg.resolved_obsidian_root()
+    if obs_root is None:
+        obsidian_status: Dict[str, Any] = {
+            "configured": False,
+            "path": None,
+            "exists": False,
+            "writable": False,
+        }
+    else:
+        exp = obs_root.expanduser()
+        exists = exp.is_dir()
+        probe_dir = exp if exists else exp.parent
+        writable = os.access(str(probe_dir), os.W_OK) if probe_dir.exists() else False
+        obsidian_status = {
+            "configured": True,
+            "path": str(exp),
+            "exists": exists,
+            "writable": writable,
+        }
+
+    feishu_status = check_feishu_status()
+    profiles = list_profile_statuses(base_home)
+    launch_cmd, launch_args, launch_env = resolve_server_launch_command()
+
+    recommendations = []
+    if not mlx_loc and not has_faster_whisper:
+        recommendations.append("未检测到本地 Whisper 转写后端，建议安装 faster-whisper（或 Apple Silicon 安装 mlx-whisper）。")
+    if is_apple_silicon and not mlx_loc and has_faster_whisper:
+        recommendations.append("当前使用 faster-whisper（CPU）；如需 Apple Silicon GPU 加速可执行：`uv tool install mlx-whisper`。")
+    if not yt_dlp_bin:
+        recommendations.append("建议安装 `yt-dlp`（`brew install yt-dlp`）以启用 YouTube/B站字幕快通道。")
+    if not obsidian_status["configured"] and not feishu_status["authenticated"]:
+        recommendations.append("尚未就绪任何目标知识库：请通过 `omni-clipper init --obsidian-root <目录>` 配置 Obsidian，或运行 `lark-cli auth login` 登录飞书。")
+
+    ready = bool(
+        (mlx_loc or has_faster_whisper or yt_dlp_bin)
+        and (obsidian_status["configured"] or feishu_status["installed"])
+    )
+
+    return {
+        "ok": True,
+        "ready": ready,
+        "system": {
+            "os": sys.platform,
+            "arch": py_platform.machine(),
+            "apple_silicon": is_apple_silicon,
+            "python": sys.executable,
+            "python_version": py_platform.python_version(),
+        },
+        "config": {
+            "home": str(base_home),
+            "config_file": str(config_path(base_home)),
+            "default_target": cfg.default_target,
+            "default_video_mode": cfg.default_video_mode,
+            "default_whisper_model": cfg.default_whisper_model,
+            "default_whisper_backend": cfg.default_whisper_backend,
+        },
+        "engines": {
+            "ocr_backend": ocr_id,
+            "ocr_description": ocr_desc,
+            "mlx_whisper": mlx_loc,
+            "faster_whisper": has_faster_whisper,
+            "yt_dlp": yt_dlp_bin,
+            "ffmpeg": ffmpeg_bin,
+            "ffprobe": ffprobe_bin,
+            "bili_cli_optional": bili_bin,
+            "playwright": pw_installed,
+            "system_browser_fallback": chrome_bin,
+        },
+        "sinks": {
+            "obsidian": obsidian_status,
+            "feishu": feishu_status,
+        },
+        "isolated_profiles": profiles,
+        "mcp_launch": {
+            "command": launch_cmd,
+            "args": launch_args,
+            "env": launch_env,
+        },
+        "recommendations": recommendations,
+    }
