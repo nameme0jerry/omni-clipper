@@ -1,4 +1,4 @@
-"""Zero-dependency, FD-isolated Model Context Protocol (MCP) Stdio Server for OmniClipper."""
+"""Zero-dependency, cross-platform (macOS & Windows binary-safe) MCP Stdio Server for OmniClipper."""
 
 from __future__ import annotations
 
@@ -23,10 +23,11 @@ SUPPORTED_PROTOCOL_VERSIONS = (
 )
 
 SERVER_INSTRUCTIONS = (
-    "OmniClipper 全平台剪藏与双知识库归档引擎："
-    "1) 先调 clipper_extract 提取公众号/小红书/抖音/视频号/B站/YouTube/知乎/微博/播客/网页的纯净图文、防盗链本地资产与带时间戳逐字稿；"
-    "2) 若用户指定了模糊目录或飞书空间，调 clipper_destinations 查询目录/节点列表；"
-    "3) 按规范生成中文总结与纯净正文（图文须保留所有 asset:// 插图占位符；中文音视频可设 append_source_transcript=true 由引擎自动拼接 100% 源逐字稿），最后调 clipper_save 完成校验并写入 Obsidian 或飞书知识库。"
+    "OmniClipper 跨平台（macOS & Windows）全网剪藏与多端文档归档引擎："
+    "1) 先调 clipper_extract 提取公众号/小红书/抖音/视频号/B站/YouTube/知乎/微博/播客/网页的正文、防盗链本地资产、原生离线 OCR 或带时间戳逐字稿；"
+    "2) 若用户指定了具体目录、知识空间或数据库，调 clipper_destinations 查询 Obsidian / 飞书 / Notion / 企业微信文档 / 钉钉文档的可用目录列表；"
+    "3) 按规范生成中文总结与纯净正文（图文须保留所有 asset:// 插图占位符；中文长音视频可设 append_source_transcript=true 由引擎自动拼接 100% 源逐字稿），"
+    "最后调 clipper_save 按用户选择的 target（支持 obsidian / feishu / notion / wecom_doc / dingtalk_doc 单选或逗号组合多选）完成校验与归档。"
 )
 
 
@@ -35,7 +36,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "name": "clipper_extract",
         "description": (
             "提取任意支持平台（微信公众号、小红书图文/视频、抖音、微信视频号、B站、YouTube、知乎、微博、小宇宙/Apple播客、通用网页或本地音视频文件）"
-            "的正文、防盗链本地化图片（asset:// 占位符）、离线卡片 OCR 文字或带时间戳的语音逐字稿。"
+            "的正文、防盗链本地化图片（asset:// 占位符）、原生离线卡片 OCR（macOS Apple Vision / Windows Media OCR）或带时间戳的语音逐字稿。"
             "注意：请原样传入原始链接（尤其是小红书 xhslink.cn 短链切勿自行展开）。"
         ),
         "inputSchema": {
@@ -43,16 +44,16 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "properties": {
                 "source": {
                     "type": "string",
-                    "description": "待剪藏的原始 URL 或本地音视频文件绝对路径。",
+                    "description": "待剪藏的原始 URL 或本地音视频文件路径。",
                 },
                 "whisper_model": {
                     "type": "string",
-                    "description": "无字幕音视频转写模型大小（默认读取配置 medium；可选 tiny/base/small/medium/large-v3）。",
+                    "description": "无字幕音视频转写模型大小（默认 medium；可选 tiny/base/small/medium/large-v3）。",
                 },
                 "whisper_backend": {
                     "type": "string",
                     "enum": ["auto", "mlx", "faster-whisper"],
-                    "description": "Whisper 后端选择（默认 auto：Apple Silicon 优先 MLX GPU 加速，自动回退 faster-whisper）。",
+                    "description": "Whisper 后端选择（默认 auto：Apple Silicon 优先 MLX，Windows/Linux 自动检测 CUDA 或回退 CPU）。",
                 },
                 "subs_only": {
                     "type": "boolean",
@@ -60,7 +61,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 },
                 "title_hint": {
                     "type": "string",
-                    "description": "可选自定义标题覆盖（常用于无标题本地录音文件）。",
+                    "description": "可选自定义标题覆盖。",
                 },
             },
             "required": ["source"],
@@ -68,22 +69,37 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "clipper_destinations",
-        "description": "查询本地 Obsidian 配置根目录下的现有子文件夹结构，以及飞书知识库（Wiki）的空间与节点列表，便于按用户自然语言指引精准路由归档位置。",
+        "description": "查询本地 Obsidian 子目录树，以及飞书知识库、Notion 页面/数据库、企业微信文档空间、钉钉知识库与目录节点列表。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {
                     "type": "string",
-                    "enum": ["all", "obsidian", "feishu", "both"],
-                    "description": "查询哪一端的目录结构（默认 all）。",
+                    "description": "查询哪一端（默认 all；可选 obsidian / feishu / notion / wecom_doc / dingtalk_doc 或逗号组合）。",
                 },
                 "feishu_space_id": {
                     "type": "string",
-                    "description": "可选：指定飞书知识空间 space_id 以列出该空间下的节点树；省略则列出全部知识空间。",
+                    "description": "可选：指定飞书知识空间 space_id 列出节点。",
                 },
                 "feishu_parent_token": {
                     "type": "string",
-                    "description": "可选：配合 feishu_space_id 列出指定父节点下的子节点。",
+                    "description": "可选：指定飞书父节点 token。",
+                },
+                "notion_query": {
+                    "type": "string",
+                    "description": "可选：按关键词搜索已授权的 Notion 页面或数据库。",
+                },
+                "wecom_space_id": {
+                    "type": "string",
+                    "description": "可选：指定企业微信微文档 spaceid 查看空间详情。",
+                },
+                "dingtalk_workspace_id": {
+                    "type": "string",
+                    "description": "可选：指定钉钉知识库 workspaceId 列出其下目录节点。",
+                },
+                "dingtalk_parent_node_id": {
+                    "type": "string",
+                    "description": "可选：指定钉钉知识库父节点 parentDentryUuid。",
                 },
                 "obsidian_max_depth": {
                     "type": "integer",
@@ -99,8 +115,8 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "clipper_save",
         "description": (
-            "对整理好的 AI 总结与纯净 Markdown 笔记执行完整性门禁校验（校验逐字稿 100% 不漏段或校验图文 asset:// 插图未丢失），"
-            "随后自动完成图片落盘与路径重写，归档至本地 Obsidian 和/或飞书知识库。"
+            "对整理好的 AI 总结与纯净 Markdown 笔记执行完整性门禁校验（逐字稿 100% 不漏段、图文 asset:// 插图防丢失），"
+            "并按用户选择归档至 Obsidian、飞书文档/知识库、Notion、企业微信文档、钉钉文档中的任意一端或多端组合。"
         ),
         "inputSchema": {
             "type": "object",
@@ -122,21 +138,23 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 },
                 "target": {
                     "type": "string",
-                    "enum": ["obsidian", "feishu", "both"],
-                    "description": "归档目标：obsidian（本地库）、feishu（飞书知识库）或 both（双端同存）；省略时使用用户配置的默认目标。",
+                    "description": (
+                        "归档目标（省略时沿用用户默认配置）：可选 obsidian / feishu / notion / wecom_doc / dingtalk_doc，"
+                        "也支持逗号分隔同时归档多端（如 'obsidian,notion' 或 'feishu,wecom_doc'）。"
+                    ),
                 },
                 "content_mode": {
                     "type": "string",
                     "enum": ["article", "summary_and_transcript", "summary_only"],
-                    "description": "图文传 article；音视频/播客按用户指令传 summary_and_transcript（默认含完整逐字稿）或 summary_only（仅总结不含逐字稿）。",
+                    "description": "图文传 article；音视频/播客按指令传 summary_and_transcript（默认含逐字稿）或 summary_only（仅总结）。",
                 },
                 "append_source_transcript": {
                     "type": "boolean",
-                    "description": "长视频省 Token 推荐项：设为 true 时，本地引擎在校验总结栏目后自动把 100% 完整源逐字稿（含 revisions 修正）分段拼接到文末。",
+                    "description": "长视频省 Token 推荐项：设为 true 时由本地引擎自动把 100% 完整源逐字稿分段拼接到文末。",
                 },
                 "revisions": {
                     "type": "array",
-                    "description": "可选：逐字稿同音错字修正或外语逐段翻译映射（1-based 闭区间段号，按序不重叠，每项最多 20 段）。",
+                    "description": "可选：逐字稿同音错字修正或外语逐段翻译映射（1-based 闭区间段号，每项最多 20 段）。",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -149,12 +167,12 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 },
                 "obsidian_subfolder": {
                     "type": "string",
-                    "description": "可选：Obsidian 根目录下的相对子文件夹路径（例如 '公众号精选' 或 '视频笔记/AI'）。",
+                    "description": "可选：Obsidian 相对子文件夹（如 '公众号精选'）。",
                 },
                 "tags": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "可选：附加到笔记 YAML Frontmatter 的标签列表。",
+                    "description": "可选：标签列表（用于 Obsidian YAML 或 Notion 数据库标签列）。",
                 },
                 "frontmatter": {
                     "type": "object",
@@ -162,23 +180,43 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 },
                 "feishu_space_id": {
                     "type": "string",
-                    "description": "可选：飞书目标知识空间 space_id（与 feishu_parent_token 均省略时默认存入『我的知识库 my_library』）。",
+                    "description": "可选：飞书目标知识空间 space_id（省略默认存入我的知识库 my_library）。",
                 },
                 "feishu_parent_token": {
                     "type": "string",
                     "description": "可选：飞书知识库指定父节点 node_token。",
                 },
+                "notion_parent_id": {
+                    "type": "string",
+                    "description": "可选：Notion 目标父页面或数据库的 ID / URL。",
+                },
+                "wecom_space_id": {
+                    "type": "string",
+                    "description": "可选：企业微信微文档目标空间 spaceid。",
+                },
+                "wecom_father_id": {
+                    "type": "string",
+                    "description": "可选：企业微信微文档父目录 fatherid。",
+                },
+                "dingtalk_workspace_id": {
+                    "type": "string",
+                    "description": "可选：钉钉目标知识库 workspaceId。",
+                },
+                "dingtalk_parent_node_id": {
+                    "type": "string",
+                    "description": "可选：钉钉目标父目录节点 parentDentryUuid。",
+                },
                 "allow_missing_assets": {
                     "type": "boolean",
-                    "description": "仅当用户明确要求删除原帖配图时设为 true（默认 false，漏图会拦截提醒）。",
+                    "description": "仅当用户明确要求删除原帖配图时设为 true（默认 false）。",
                 },
                 "allow_duplicate": {
                     "type": "boolean",
-                    "description": "是否允许对已剪藏过的同一 URL 再次归档（默认 true，生成不覆盖旧笔记的新文件）。",
+                    "description": "是否允许对已剪藏过的同一 URL 再次归档（默认 true）。",
                 },
                 "overwrite": {
                     "type": "boolean",
-                    "description": "同名 Obsidian 文件是否直接覆盖（默认 false，自动追加 _2 后缀保护旧笔记）。",
+                    "description": "同名 Obsidian 文件是否直接覆盖（默认 false）。",
                 },
             },
             "required": ["job_id", "title", "markdown_body"],
@@ -186,7 +224,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "clipper_doctor",
-        "description": "诊断本机剪藏引擎就绪状态：检查 Apple Vision / RapidOCR、MLX / faster-whisper、yt-dlp、ffmpeg、各平台隔离登录会话、Obsidian 路径及飞书 lark-cli 授权状态。",
+        "description": "诊断本机剪藏引擎状态（macOS / Windows / Linux）：检查原生离线 OCR、Whisper GPU/CPU 加速、隔离登录会话及五大归档端（Obsidian / 飞书 / Notion / 企业微信文档 / 钉钉文档）就绪状态。",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -194,46 +232,48 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "clipper_config",
-        "description": "读取或更新 ~/.omni-clipper/config.json 用户偏好配置（如 obsidian_root、default_target、default_video_mode、默认飞书空间等）。",
+        "description": "读取或更新 ~/.omni-clipper/config.json 用户偏好配置（如默认归档目标 default_target 及 Obsidian / 飞书 / Notion / 企业微信文档 / 钉钉文档连接参数）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": ["get", "set"],
-                    "description": "get 读取当前配置，set 更新指定字段（默认 get）。",
-                },
-                "obsidian_root": {
-                    "type": "string",
-                    "description": "本地 Obsidian 剪藏根目录绝对路径。",
+                    "description": "get 读取当前配置（密钥自动脱敏），set 更新指定字段。",
                 },
                 "default_target": {
                     "type": "string",
-                    "enum": ["obsidian", "feishu", "both"],
-                    "description": "用户未在指令中指定目标知识库时的默认落点。",
+                    "description": "默认归档目标：obsidian / feishu / notion / wecom_doc / dingtalk_doc（支持逗号多选如 'obsidian,notion'）。",
                 },
                 "default_video_mode": {
                     "type": "string",
                     "enum": ["summary_and_transcript", "summary_only"],
-                    "description": "音视频与播客的默认剪藏模式。",
+                    "description": "音视频与播客默认剪藏模式。",
                 },
                 "default_whisper_model": {
                     "type": "string",
-                    "description": "默认本地 Whisper 转写模型大小（如 medium / small / large-v3）。",
+                    "description": "默认本地 Whisper 模型大小（如 medium / small / large-v3）。",
                 },
                 "default_whisper_backend": {
                     "type": "string",
                     "enum": ["auto", "mlx", "faster-whisper"],
                     "description": "默认本地 Whisper 推理后端。",
                 },
-                "feishu_default_space_id": {
-                    "type": "string",
-                    "description": "默认飞书知识空间 space_id。",
-                },
-                "feishu_default_parent_token": {
-                    "type": "string",
-                    "description": "默认飞书知识库父节点 token。",
-                },
+                "obsidian_root": {"type": "string", "description": "本地 Obsidian 剪藏根目录路径。"},
+                "feishu_default_space_id": {"type": "string", "description": "默认飞书知识空间 space_id。"},
+                "feishu_default_parent_token": {"type": "string", "description": "默认飞书父节点 token。"},
+                "notion_api_key": {"type": "string", "description": "Notion Internal Integration Secret (ntn_...)。"},
+                "notion_default_parent_id": {"type": "string", "description": "默认 Notion 父页面或数据库 ID / 链接。"},
+                "wecom_corp_id": {"type": "string", "description": "企业微信 CorpID。"},
+                "wecom_corp_secret": {"type": "string", "description": "企业微信自建应用 Secret（需开启微文档权限）。"},
+                "wecom_default_space_id": {"type": "string", "description": "默认企业微信文档 spaceid。"},
+                "wecom_default_father_id": {"type": "string", "description": "默认企业微信文档 fatherid。"},
+                "wecom_admin_users": {"type": "string", "description": "自动授予文档管理员权限的企业微信 UserID（逗号分隔）。"},
+                "dingtalk_app_key": {"type": "string", "description": "钉钉开放平台应用 AppKey。"},
+                "dingtalk_app_secret": {"type": "string", "description": "钉钉开放平台应用 AppSecret。"},
+                "dingtalk_operator_id": {"type": "string", "description": "钉钉文档操作人 unionId。"},
+                "dingtalk_default_workspace_id": {"type": "string", "description": "默认钉钉知识库 workspaceId。"},
+                "dingtalk_default_parent_node_id": {"type": "string", "description": "默认钉钉知识库父节点 ID。"},
             },
         },
     },
@@ -243,10 +283,10 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
 PROMPTS_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "clip",
-        "description": "一键剪藏任意平台链接或本地音视频为 AI 总结 + 纯净 Markdown 并归档入 Obsidian 或飞书知识库",
+        "description": "一键剪藏任意平台链接或本地音视频并归档至 Obsidian / 飞书 / Notion / 企业微信文档 / 钉钉文档",
         "arguments": [
             {"name": "source", "description": "待剪藏链接或本地音视频文件路径", "required": True},
-            {"name": "instruction", "description": "可选归档要求（如存入飞书某知识库、Obsidian 子目录、仅总结不含逐字稿等）", "required": False},
+            {"name": "instruction", "description": "可选归档要求（如存入 Notion / 企业微信文档 / 钉钉知识库 / 飞书 / Obsidian，或仅总结不含逐字稿）", "required": False},
         ],
     }
 ]
@@ -271,6 +311,10 @@ def dispatch_tool_call(name: str, arguments: Dict[str, Any]) -> Tuple[Dict[str, 
                 target=str(args.get("target") or "all"),
                 feishu_space_id=args.get("feishu_space_id"),
                 feishu_parent_token=args.get("feishu_parent_token"),
+                notion_query=args.get("notion_query"),
+                wecom_space_id=args.get("wecom_space_id"),
+                dingtalk_workspace_id=args.get("dingtalk_workspace_id"),
+                dingtalk_parent_node_id=args.get("dingtalk_parent_node_id"),
                 obsidian_max_depth=int(args.get("obsidian_max_depth", 2)),
                 check_url=args.get("check_url"),
             )
@@ -290,6 +334,11 @@ def dispatch_tool_call(name: str, arguments: Dict[str, Any]) -> Tuple[Dict[str, 
                 frontmatter=args.get("frontmatter"),
                 feishu_space_id=args.get("feishu_space_id"),
                 feishu_parent_token=args.get("feishu_parent_token"),
+                notion_parent_id=args.get("notion_parent_id"),
+                wecom_space_id=args.get("wecom_space_id"),
+                wecom_father_id=args.get("wecom_father_id"),
+                dingtalk_workspace_id=args.get("dingtalk_workspace_id"),
+                dingtalk_parent_node_id=args.get("dingtalk_parent_node_id"),
                 allow_missing_assets=bool(args.get("allow_missing_assets", False)),
                 allow_duplicate=bool(args.get("allow_duplicate", True)),
                 overwrite=bool(args.get("overwrite", False)),
@@ -309,6 +358,18 @@ def dispatch_tool_call(name: str, arguments: Dict[str, Any]) -> Tuple[Dict[str, 
                 default_whisper_backend=args.get("default_whisper_backend"),
                 feishu_default_space_id=args.get("feishu_default_space_id"),
                 feishu_default_parent_token=args.get("feishu_default_parent_token"),
+                notion_api_key=args.get("notion_api_key"),
+                notion_default_parent_id=args.get("notion_default_parent_id"),
+                wecom_corp_id=args.get("wecom_corp_id"),
+                wecom_corp_secret=args.get("wecom_corp_secret"),
+                wecom_default_space_id=args.get("wecom_default_space_id"),
+                wecom_default_father_id=args.get("wecom_default_father_id"),
+                wecom_admin_users=args.get("wecom_admin_users"),
+                dingtalk_app_key=args.get("dingtalk_app_key"),
+                dingtalk_app_secret=args.get("dingtalk_app_secret"),
+                dingtalk_operator_id=args.get("dingtalk_operator_id"),
+                dingtalk_default_workspace_id=args.get("dingtalk_default_workspace_id"),
+                dingtalk_default_parent_node_id=args.get("dingtalk_default_parent_node_id"),
             )
             return res, False
 
@@ -330,7 +391,6 @@ def handle_rpc_request(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     req_id = msg.get("id")
     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
-    # Notifications have no `id`
     if req_id is None:
         return None
 
@@ -427,11 +487,6 @@ def handle_rpc_request(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def _read_next_rpc_message(stdin_buf: BinaryIO) -> Tuple[Optional[Dict[str, Any]], str]:
-    """
-    Read next JSON-RPC message from `stdin_buf`.
-    Supports standard MCP newline-delimited JSON as well as Content-Length header framing.
-    Returns `(parsed_dict_or_None_on_EOF, framing_mode)`.
-    """
     while True:
         line = stdin_buf.readline()
         if not line:
@@ -442,7 +497,6 @@ def _read_next_rpc_message(stdin_buf: BinaryIO) -> Tuple[Optional[Dict[str, Any]
 
         if stripped.lower().startswith(b"content-length:"):
             length = int(stripped.split(b":", 1)[1].strip())
-            # Consume remaining headers until blank line
             while True:
                 hdr = stdin_buf.readline()
                 if not hdr or hdr in (b"\r\n", b"\n"):
@@ -466,12 +520,25 @@ def _write_rpc_message(out_buf: BinaryIO, payload: Dict[str, Any], mode: str) ->
 
 
 def serve_stdio() -> int:
-    """Run the MCP Stdio loop with OS-level stdout FD isolation."""
+    """Run the MCP Stdio loop with OS-level stdout FD isolation and Windows binary-mode safety."""
+    if sys.platform == "win32":
+        import msvcrt  # type: ignore
+
+        msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+        msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+
     rpc_fd = os.dup(sys.stdout.fileno())
-    os.set_inheritable(rpc_fd, False)
-    # Redirect fd 1 -> stderr so subprocesses and C libraries cannot pollute JSON-RPC stdout
+    try:
+        os.set_inheritable(rpc_fd, False)
+    except OSError:
+        pass
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     sys.stdout = sys.stderr
+
+    if sys.platform == "win32":
+        import msvcrt  # type: ignore
+
+        msvcrt.setmode(rpc_fd, os.O_BINARY)
 
     rpc_out = os.fdopen(rpc_fd, "wb", buffering=0)
     stdin_buf = sys.stdin.buffer

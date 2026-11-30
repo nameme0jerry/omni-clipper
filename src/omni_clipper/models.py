@@ -86,7 +86,7 @@ class TranscriptPayload:
     full_text: str
     language: Optional[str] = None
     duration_sec: float = 0.0
-    source_kind: str = "whisper"  # "subtitles" | "bili_cli" | "xhs_srt" | "mlx-whisper" | "faster-whisper"
+    source_kind: str = "whisper"
     model_size: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -116,7 +116,7 @@ class ExtractorResult:
     """Normalized extraction payload stored in staging/<job_id>/manifest.json."""
 
     job_id: str
-    platform: str  # wechat_mp | xiaohongshu | zhihu | weibo | bilibili | youtube | douyin | wechat_channels | podcast | web | local_media
+    platform: str
     content_kind: str  # "article" | "image_note" | "video" | "podcast"
     source_url: str
     canonical_url: str
@@ -183,16 +183,24 @@ class ExtractorResult:
 
 @dataclass
 class SaveResult:
-    """Outcome of archiving a verified note into Obsidian and/or Feishu Wiki."""
+    """Outcome of archiving a verified note into one or more user-selected destinations."""
 
     ok: bool = True
     job_id: str = ""
     target: str = "obsidian"
+    targets: List[str] = field(default_factory=list)
     obsidian_path: Optional[str] = None
     obsidian_assets_saved: int = 0
     feishu_node_token: Optional[str] = None
     feishu_doc_id: Optional[str] = None
     feishu_url: Optional[str] = None
+    notion_page_id: Optional[str] = None
+    notion_url: Optional[str] = None
+    wecom_doc_id: Optional[str] = None
+    wecom_url: Optional[str] = None
+    dingtalk_doc_id: Optional[str] = None
+    dingtalk_url: Optional[str] = None
+    sink_results: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     verification: Dict[str, Any] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
 

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -83,13 +84,17 @@ def _run_lark_cli(args: List[str], *, cwd: Optional[str] = None, timeout: int = 
             ],
         )
 
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     proc = subprocess.run(
         [lark_bin, *args],
         cwd=cwd,
         env=_lark_env(),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
+        creationflags=no_win,
     )
     payload = _extract_json_from_output(proc.stdout, proc.stderr)
     combined_err = (proc.stderr or proc.stdout or "").strip()
@@ -141,12 +146,16 @@ def check_feishu_status() -> Dict[str, Any]:
     if not lark_bin:
         return {"installed": False, "authenticated": False, "binary": None, "note": "未安装 lark-cli"}
     try:
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         proc = subprocess.run(
             [lark_bin, "auth", "status", "--json"],
             env=_lark_env(),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
+            creationflags=no_win,
         )
         data = _extract_json_from_output(proc.stdout, proc.stderr)
         inner = data.get("data") if isinstance(data.get("data"), dict) else data

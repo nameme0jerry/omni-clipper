@@ -1,4 +1,4 @@
-"""Safe, backup-first, idempotent registration across all local AI Agents."""
+"""Safe, backup-first, cross-platform (macOS, Windows & Linux) registration across all local AI Agents."""
 
 from __future__ import annotations
 
@@ -48,18 +48,29 @@ def bundled_skill_text() -> str:
 
 def resolve_server_launch_command(explicit_bin: Optional[str] = None) -> Tuple[str, List[str], Dict[str, str]]:
     """
-    Determine the most reliable executable + args so GUI/CLI agents with minimal PATH
-    can spawn the OmniClipper Stdio MCP server without environment issues.
+    Determine the most reliable executable + args on macOS, Windows, and Linux so GUI/CLI agents
+    with minimal PATH can spawn the OmniClipper Stdio MCP server without environment issues.
     """
     if explicit_bin:
         return explicit_bin, ["mcp"], {}
+
     which_bin = shutil.which("omni-clipper")
     if which_bin and Path(which_bin).is_file():
         return str(Path(which_bin).resolve()), ["mcp"], {}
-    # Fallback to running `python -m omni_clipper.cli mcp` with current Python interpreter
+
+    # On Windows, check Python Scripts directory next to sys.executable
+    if sys.platform == "win32":
+        py_dir = Path(sys.executable).resolve().parent
+        for cand in (
+            py_dir / "Scripts" / "omni-clipper.exe",
+            py_dir / "omni-clipper.exe",
+            Path.home() / ".local" / "bin" / "omni-clipper.exe",
+        ):
+            if cand.is_file():
+                return str(cand), ["mcp"], {}
+
     src_root = str(Path(__file__).resolve().parents[1])
     env: Dict[str, str] = {}
-    # Only inject PYTHONPATH if package is not installed in site-packages
     if "site-packages" not in str(Path(__file__).resolve()):
         env["PYTHONPATH"] = src_root
     return sys.executable, ["-m", "omni_clipper.cli", "mcp"], env
@@ -79,9 +90,13 @@ def _atomic_write_text(path: Path, content: str) -> None:
     mode = path.stat().st_mode if path.exists() else 0o600
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)
-        os.chmod(tmp_name, mode & 0o777)
+        if sys.platform != "win32":
+            try:
+                os.chmod(tmp_name, mode & 0o777)
+            except OSError:
+                pass
         os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):
@@ -225,7 +240,6 @@ def _find_yaml_mapping_block(lines: List[str], key: str, indent: int, start: int
                 if cur_indent <= indent:
                     break
                 blk_end += 1
-            # Do not swallow trailing top-level comments belonging to the next section
             while blk_end > idx + 1 and (not lines[blk_end - 1].strip() or lines[blk_end - 1].lstrip().startswith("#")):
                 if lines[blk_end - 1].lstrip().startswith("#"):
                     c_indent = len(lines[blk_end - 1]) - len(lines[blk_end - 1].lstrip(" "))
@@ -274,7 +288,6 @@ def _patch_dsh_settings(dsh_home: Path, entry: Optional[Dict[str, Any]]) -> Tupl
         _atomic_write_text(settings_path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
         return action, settings_path, bak
 
-    # YAML comment-preserving surgical update
     if not settings_path.exists():
         if entry is None:
             return "unchanged", settings_path, None
@@ -391,15 +404,53 @@ def _render_codex_block(command: str, args: List[str], env: Dict[str, str]) -> s
     return "\n".join(lines) + "\n"
 
 
-def _claude_desktop_config_path(home: Path) -> Path:
+def _claude_desktop_config_path(home: Path, *, explicit_home: bool = False) -> Path:
     if sys.platform == "darwin":
         return home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
     if sys.platform == "win32":
-        appdata = os.environ.get("APPDATA")
+        appdata = os.environ.get("APPDATA") if not explicit_home else None
         if appdata:
             return Path(appdata) / "Claude" / "claude_desktop_config.json"
         return home / "AppData" / "Roaming" / "Claude" / "claude_desktop_config.json"
     return home / ".config" / "Claude" / "claude_desktop_config.json"
+
+
+def _is_desktop_app_installed(app_key: str) -> bool:
+    """Detect GUI desktop agent installations across macOS and Windows."""
+    if sys.platform == "darwin":
+        mac_map = {
+            "dsh": Path("/Applications/DeepSeek Harness.app"),
+            "workbuddy": Path("/Applications/WorkBuddy.app"),
+            "claude": Path("/Applications/Claude.app"),
+            "cursor": Path("/Applications/Cursor.app"),
+        }
+        cand = mac_map.get(app_key)
+        return bool(cand and cand.exists())
+
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA", "")) if os.environ.get("LOCALAPPDATA") else None
+        prog = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        win_candidates: Dict[str, List[Path]] = {
+            "dsh": [
+                *([local_app / "Programs" / "DeepSeek Harness"] if local_app else []),
+                prog / "DeepSeek Harness",
+            ],
+            "workbuddy": [
+                *([local_app / "Programs" / "WorkBuddy"] if local_app else []),
+                prog / "WorkBuddy",
+            ],
+            "claude": [
+                *([local_app / "AnthropicClaude"] if local_app else []),
+                *([local_app / "Programs" / "claude"] if local_app else []),
+            ],
+            "cursor": [
+                *([local_app / "Programs" / "cursor"] if local_app else []),
+                prog / "Cursor",
+            ],
+        }
+        return any(p.exists() for p in win_candidates.get(app_key, []))
+
+    return False
 
 
 def register_all_agents(
@@ -410,7 +461,7 @@ def register_all_agents(
     include_undetected: bool = False,
 ) -> List[AgentTargetResult]:
     """
-    Discover and safely register (or uninstall) OmniClipper across:
+    Discover and safely register (or uninstall) OmniClipper across macOS, Windows, and Linux for:
     1. Antigravity (~/.gemini/config/mcp_config.json + skills)
     2. DeepSeek Harness ($DSH_HOME / ~/.dsh/settings.yaml + ~/.dsh/skills)
     3. WorkBuddy ($WORKBUDDY_CONFIG_DIR / ~/.workbuddy/mcp.json + ~/.workbuddy/skills)
@@ -419,6 +470,7 @@ def register_all_agents(
     6. Cursor (~/.cursor/mcp.json)
     7. Codex & Shared .agents (~/.codex/config.toml + ~/.agents/skills)
     """
+    explicit_home = home_dir is not None
     home = (home_dir or Path.home()).expanduser().resolve()
     cmd, args, env = resolve_server_launch_command(explicit_bin)
 
@@ -459,11 +511,9 @@ def register_all_agents(
         results.append(AgentTargetResult("antigravity", False, "skipped", note="未检测到 ~/.gemini/config"))
 
     # 2. DeepSeek Harness (App + dsh CLI)
-    dsh_env = os.environ.get("DSH_HOME", "").strip() if home_dir is None else ""
+    dsh_env = os.environ.get("DSH_HOME", "").strip() if not explicit_home else ""
     dsh_home = Path(dsh_env).expanduser().resolve() if dsh_env else (home / ".dsh")
-    dsh_app_exists = home_dir is None and (
-        Path("/Applications/DeepSeek Harness.app").exists() or shutil.which("dsh") is not None
-    )
+    dsh_app_exists = (not explicit_home) and (_is_desktop_app_installed("dsh") or shutil.which("dsh") is not None)
     dsh_detected = dsh_home.exists() or dsh_app_exists or include_undetected
     if dsh_detected:
         try:
@@ -478,9 +528,9 @@ def register_all_agents(
         results.append(AgentTargetResult("deepseek-harness", False, "skipped", note="未检测到 ~/.dsh 或 DeepSeek Harness"))
 
     # 3. WorkBuddy
-    wb_env = os.environ.get("WORKBUDDY_CONFIG_DIR", "").strip() if home_dir is None else ""
+    wb_env = os.environ.get("WORKBUDDY_CONFIG_DIR", "").strip() if not explicit_home else ""
     wb_home = Path(wb_env).expanduser().resolve() if wb_env else (home / ".workbuddy")
-    wb_app_exists = home_dir is None and Path("/Applications/WorkBuddy.app").exists()
+    wb_app_exists = (not explicit_home) and _is_desktop_app_installed("workbuddy")
     wb_detected = wb_home.exists() or wb_app_exists or include_undetected
     if wb_detected:
         try:
@@ -512,8 +562,8 @@ def register_all_agents(
         results.append(AgentTargetResult("claude-code", False, "skipped", note="未检测到 ~/.claude.json"))
 
     # 5. Claude Desktop
-    cd_cfg = _claude_desktop_config_path(home)
-    cd_detected = cd_cfg.parent.exists() or (home_dir is None and Path("/Applications/Claude.app").exists()) or include_undetected
+    cd_cfg = _claude_desktop_config_path(home, explicit_home=explicit_home)
+    cd_detected = cd_cfg.parent.exists() or ((not explicit_home) and _is_desktop_app_installed("claude")) or include_undetected
     if cd_detected:
         try:
             act, bak = _patch_json_mcp_servers(cd_cfg, None if uninstall else stdio_plain)
@@ -525,7 +575,7 @@ def register_all_agents(
 
     # 6. Cursor
     cursor_dir = home / ".cursor"
-    cursor_detected = cursor_dir.exists() or include_undetected
+    cursor_detected = cursor_dir.exists() or ((not explicit_home) and _is_desktop_app_installed("cursor")) or include_undetected
     if cursor_detected:
         try:
             mcp_p = cursor_dir / "mcp.json"

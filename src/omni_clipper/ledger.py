@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 import urllib.parse
@@ -62,8 +63,8 @@ def canonicalize_source_key(source: str) -> str:
         return ""
     if not raw.startswith(("http://", "https://")):
         try:
-            return f"file://{Path(raw).expanduser().resolve()}"
-        except OSError:
+            return Path(raw).expanduser().resolve().as_uri()
+        except (OSError, ValueError):
             return raw
 
     try:
@@ -90,14 +91,12 @@ def canonicalize_source_key(source: str) -> str:
     for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
         kl = k.lower()
         if k in SEMANTIC_QUERY_KEYS or kl in SEMANTIC_QUERY_KEYS:
-            # Normalize default Bilibili ?p=1 to canonical video root
             if kl == "p" and v == "1" and "bilibili.com" in host:
                 continue
             kept_pairs.append((k, v))
             continue
         if kl in TRACKING_EXACT or any(kl.startswith(p) for p in TRACKING_PREFIXES):
             continue
-        # For unknown domains, keep short non-tracking query keys
         if host not in (
             "www.bilibili.com",
             "www.xiaohongshu.com",
@@ -118,7 +117,7 @@ def canonicalize_source_key(source: str) -> str:
 
 
 class ClipLedger:
-    """SQLite-backed deduplication and history store."""
+    """SQLite-backed deduplication and history store across all local and cloud sinks."""
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
         self.db_path = db_path or (get_clipper_home() / "ledger.sqlite3")
@@ -146,10 +145,14 @@ class ClipLedger:
                     obsidian_path TEXT,
                     feishu_url TEXT,
                     feishu_node_token TEXT,
+                    remote_urls_json TEXT,
                     created_at INTEGER NOT NULL
                 )
                 """
             )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(clips)").fetchall()}
+            if "remote_urls_json" not in cols:
+                conn.execute("ALTER TABLE clips ADD COLUMN remote_urls_json TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_clips_source_key ON clips(source_key)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_clips_canonical ON clips(canonical_url)")
 
@@ -166,7 +169,16 @@ class ClipLedger:
                 """,
                 (key1, key2, key1, key2),
             ).fetchall()
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r)
+            if d.get("remote_urls_json"):
+                try:
+                    d["remote_urls"] = json.loads(d["remote_urls_json"])
+                except ValueError:
+                    d["remote_urls"] = {}
+            out.append(d)
+        return out
 
     def record(
         self,
@@ -180,17 +192,19 @@ class ClipLedger:
         obsidian_path: Optional[str] = None,
         feishu_url: Optional[str] = None,
         feishu_node_token: Optional[str] = None,
+        remote_urls: Optional[Dict[str, str]] = None,
     ) -> int:
         source_key = canonicalize_source_key(canonical_url or original_source)
         canon = canonicalize_source_key(canonical_url) if canonical_url else source_key
         now = int(time.time())
+        urls_json = json.dumps(remote_urls or {}, ensure_ascii=False) if remote_urls else None
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO clips (
                     source_key, original_source, canonical_url, platform, content_kind,
-                    title, target, obsidian_path, feishu_url, feishu_node_token, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, target, obsidian_path, feishu_url, feishu_node_token, remote_urls_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     source_key,
@@ -203,6 +217,7 @@ class ClipLedger:
                     obsidian_path,
                     feishu_url,
                     feishu_node_token,
+                    urls_json,
                     now,
                 ),
             )

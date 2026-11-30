@@ -1,10 +1,10 @@
-"""Compatibility setup.py for offline/legacy setuptools (<64) alongside PEP 621 pyproject.toml."""
+"""Compatibility setup.py alongside PEP 621 pyproject.toml."""
 
 from setuptools import find_packages, setup
 
 setup(
     name="omni-clipper",
-    version="0.1.0",
+    version="0.2.0",
     license="MIT",
     package_dir={"": "src"},
     packages=find_packages(where="src"),
@@ -12,6 +12,7 @@ setup(
         "omni_clipper": [
             "resources/skill_template/*.md",
             "ocr/*.m",
+            "ocr/*.ps1",
         ]
     },
     entry_points={

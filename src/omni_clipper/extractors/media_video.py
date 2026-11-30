@@ -66,9 +66,24 @@ def _ensure_tool_path() -> None:
 _ensure_tool_path()
 
 
+def _ytdlp_cmd_prefix() -> Optional[List[str]]:
+    _ensure_tool_path()
+    bin_path = shutil.which("yt-dlp")
+    if bin_path:
+        return [bin_path]
+    if importlib.util.find_spec("yt_dlp") is not None:
+        return [sys.executable, "-m", "yt_dlp"]
+    return None
+
+
 def find_ytdlp() -> Optional[str]:
     _ensure_tool_path()
-    return shutil.which("yt-dlp")
+    bin_path = shutil.which("yt-dlp")
+    if bin_path:
+        return bin_path
+    if importlib.util.find_spec("yt_dlp") is not None:
+        return f"{sys.executable} -m yt_dlp"
+    return None
 
 
 def progress(msg: str) -> None:
@@ -77,7 +92,16 @@ def progress(msg: str) -> None:
 
 def _run_quiet(cmd: List[str], timeout: int = 120) -> Optional[str]:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=no_win,
+        )
         if proc.returncode == 0:
             return proc.stdout.strip()
     except Exception:
@@ -90,11 +114,11 @@ def ytdlp_isolation_args() -> List[str]:
     global _YTDLP_ISOLATION_CACHE
     if _YTDLP_ISOLATION_CACHE is not None:
         return list(_YTDLP_ISOLATION_CACHE)
-    ytdlp_bin = find_ytdlp()
-    if not ytdlp_bin:
+    prefix = _ytdlp_cmd_prefix()
+    if not prefix:
         _YTDLP_ISOLATION_CACHE = []
         return []
-    help_text = _run_quiet([ytdlp_bin, "--help"], timeout=15) or ""
+    help_text = _run_quiet([*prefix, "--help"], timeout=15) or ""
     supported = [
         flag
         for flag in YTDLP_ISOLATION_CANDIDATES
@@ -204,8 +228,8 @@ def try_subtitles_ytdlp(
     language: Optional[str] = None,
     include_auto: bool = True,
 ) -> Optional[TranscriptPayload]:
-    ytdlp_bin = find_ytdlp()
-    if not ytdlp_bin:
+    prefix = _ytdlp_cmd_prefix()
+    if not prefix:
         return None
     sub_dir = Path(tempfile.mkdtemp(prefix="subs_", dir=str(work_dir)))
     langs = list(
@@ -235,7 +259,7 @@ def try_subtitles_ytdlp(
 
     for flag in flags:
         cmd = [
-            ytdlp_bin,
+            *prefix,
             *iso,
             flag,
             "--sub-langs",
@@ -570,11 +594,24 @@ def transcribe_audio_file(
                     f"[transcribe] {state[0]}; {state[1]} segments; audio {state[2]:.0f}s; elapsed {time.monotonic() - started:.0f}s"
                 )
 
+        def _load_fw_model(model_name: str) -> Any:
+            try:
+                import ctranslate2  # type: ignore
+
+                if ctranslate2.get_cuda_device_count() > 0:
+                    return WhisperModel(model_name, device="cuda", compute_type="float16")
+            except Exception:
+                pass
+            return WhisperModel(model_name, device="cpu", compute_type="int8")
+
         worker = threading.Thread(target=_heartbeat, daemon=True)
         worker.start()
         try:
             with partial_path.open("w", encoding="utf-8") as partial_fh:
-                model = WhisperModel(size, device="cpu", compute_type="int8")
+                try:
+                    model = _load_fw_model(size)
+                except Exception:
+                    model = WhisperModel(size, device="cpu", compute_type="int8")
                 state[0] = "decoding"
                 segments_iter, info = model.transcribe(str(audio_path), beam_size=5, vad_filter=True)
                 rows: List[TranscriptSegment] = []
@@ -624,11 +661,11 @@ def transcribe_audio_file(
 
 
 def _ytdlp_metadata(url: str) -> Dict[str, Any]:
-    ytdlp_bin = find_ytdlp()
-    if not ytdlp_bin:
+    prefix = _ytdlp_cmd_prefix()
+    if not prefix:
         return {}
     raw = _run_quiet(
-        [ytdlp_bin, *ytdlp_isolation_args(), "--dump-single-json", "--skip-download", "--no-playlist", "--quiet", "--no-warnings", url],
+        [*prefix, *ytdlp_isolation_args(), "--dump-single-json", "--skip-download", "--no-playlist", "--quiet", "--no-warnings", url],
         timeout=60,
     )
     if not raw:
@@ -647,11 +684,11 @@ def _ytdlp_metadata(url: str) -> Dict[str, Any]:
 
 
 def _download_audio_ytdlp(url: str, out_dir: Path, extra_args: Optional[List[str]] = None, timeout: int = 420) -> Optional[Path]:
-    ytdlp_bin = find_ytdlp()
-    if not ytdlp_bin:
-        raise ClipperError("ytdlp_missing", "未检测到 yt-dlp，无法下载在线视频音频。", next_actions=["brew install yt-dlp 或 pip install yt-dlp"])
+    prefix = _ytdlp_cmd_prefix()
+    if not prefix:
+        raise ClipperError("ytdlp_missing", "未检测到 yt-dlp，无法下载在线视频音频。", next_actions=["pip install yt-dlp（或 macOS: brew install yt-dlp / Windows: winget install yt-dlp.yt-dlp）"])
     cmd = [
-        ytdlp_bin,
+        *prefix,
         *ytdlp_isolation_args(),
         "-f",
         "bestaudio/best",
@@ -665,7 +702,8 @@ def _download_audio_ytdlp(url: str, out_dir: Path, extra_args: Optional[List[str
     if extra_args:
         cmd.extend(extra_args)
     cmd.append(url)
-    subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, creationflags=no_win)
     for ext in (".m4a", ".webm", ".mp3", ".opus", ".ogg", ".aac", ".mp4", ".wav"):
         hits = list(out_dir.glob(f"*{ext}"))
         if hits and hits[0].stat().st_size > 1000:
@@ -771,7 +809,7 @@ def extract_video_or_local_media(
             platform="local_media",
             content_kind="video",
             source_url=str(local_path),
-            canonical_url=f"file://{local_path}",
+            canonical_url=local_path.as_uri(),
             title=title_hint or local_path.stem,
             transcript=transcript,
             warnings=warnings,

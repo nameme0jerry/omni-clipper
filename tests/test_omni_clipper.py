@@ -649,7 +649,203 @@ class McpServerProtocolAndSchemaTests(unittest.TestCase):
     def test_infer_default_target(self) -> None:
         self.assertEqual(infer_default_target("/some/vault", False), "obsidian")
         self.assertEqual(infer_default_target("", True), "feishu")
+        self.assertEqual(infer_default_target("", False, notion_ready=True), "notion")
+        self.assertEqual(infer_default_target("", False, wecom_ready=True), "wecom_doc")
+        self.assertEqual(infer_default_target("", False, dingtalk_ready=True), "dingtalk_doc")
         self.assertEqual(infer_default_target("", False), "obsidian")
+
+
+class WindowsAndMultiSinkTests(unittest.TestCase):
+    def test_parse_target_sinks_aliases_and_combinations(self) -> None:
+        from omni_clipper.config import parse_target_sinks
+        from omni_clipper.sinks import extract_notion_id
+
+        self.assertEqual(parse_target_sinks("both"), ["obsidian", "feishu"])
+        self.assertEqual(parse_target_sinks("企业微信文档"), ["wecom_doc"])
+        self.assertEqual(parse_target_sinks("钉钉知识库"), ["dingtalk_doc"])
+        self.assertEqual(
+            parse_target_sinks("obsidian, notion, 企业微信, 钉钉文档, 飞书"),
+            ["obsidian", "notion", "wecom_doc", "dingtalk_doc", "feishu"],
+        )
+        self.assertEqual(
+            extract_notion_id("https://www.notion.so/myteam/AI-Inbox-1234567890abcdef1234567890abcdef?v=999"),
+            "12345678-90ab-cdef-1234-567890abcdef",
+        )
+
+    def test_windows_agent_paths_and_winrt_ocr_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="omni_win32_") as tmp:
+            fake_home = Path(tmp)
+            img_file = fake_home / "slide.png"
+            img_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"winimg" * 20)
+
+            with mock.patch("omni_clipper.agent_installer.sys.platform", "win32"):
+                results = register_all_agents(
+                    home_dir=fake_home,
+                    explicit_bin=r"C:\Users\Demo\.local\bin\omni-clipper.exe",
+                    include_undetected=True,
+                )
+                by_agent = {r.agent: r for r in results}
+                self.assertEqual(by_agent["claude-desktop"].action, "installed")
+                self.assertIn("AppData", by_agent["claude-desktop"].mcp_config_path or "")
+                self.assertEqual(by_agent["deepseek-harness"].action, "installed")
+                self.assertEqual(by_agent["workbuddy"].action, "installed")
+
+            fake_ps_output = json.dumps([{"path": str(img_file), "ok": True, "text": "Windows 原生离线识别 100%"}])
+            with mock.patch("omni_clipper.ocr.dispatcher.sys.platform", "win32"), mock.patch(
+                "omni_clipper.ocr.dispatcher._find_windows_powershell",
+                return_value=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            ), mock.patch(
+                "omni_clipper.ocr.dispatcher.subprocess.run",
+                return_value=subprocess.CompletedProcess(["powershell.exe"], 0, stdout=fake_ps_output, stderr=""),
+            ):
+                asset = AssetItem("img_01.png", "asset://img_01.png", str(img_file), "https://xhs.com/1.png", "carousel")
+                st = ocr_assets([asset], home=fake_home)
+                self.assertEqual(st, "completed_local")
+                self.assertEqual(asset.ocr_engine, "windows_media_ocr")
+                self.assertIn("Windows 原生离线识别", asset.ocr_text)
+
+    def test_five_sinks_simultaneous_archive_notion_wecom_dingtalk_obsidian(self) -> None:
+        import httpx
+
+        with tempfile.TemporaryDirectory(prefix="omni_5sinks_") as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            vault = base / "Vault"
+            vault.mkdir(parents=True)
+
+            cfg = ClipperConfig(
+                obsidian_root=str(vault),
+                default_target="obsidian,notion,wecom_doc,dingtalk_doc",
+                notion_api_key="ntn_test_secret_key_123456",
+                notion_default_parent_id="https://www.notion.so/Inbox-1234567890abcdef1234567890abcdef",
+                wecom_corp_id="ww_corp_test",
+                wecom_corp_secret="wecom_secret_987654",
+                wecom_admin_users="zhangsan",
+                dingtalk_app_key="ding_app_key",
+                dingtalk_app_secret="ding_secret_456789",
+                dingtalk_operator_id="union_op_001",
+                dingtalk_default_workspace_id="ws_ding_01",
+            )
+            save_config(cfg, home)
+
+            # Confirm secret masking works
+            masked = cfg.to_masked_dict()
+            self.assertIn("****", masked["notion_api_key"])
+            self.assertIn("****", masked["wecom_corp_secret"])
+            self.assertIn("****", masked["dingtalk_app_secret"])
+
+            job_id, job_dir = create_staging_job(home)
+            img1 = job_dir / "assets" / "img_01.jpg"
+            img1.write_bytes(b"\xff\xd8\xff\xe0" + b"jpegbytes" * 20)
+            ext_res = ExtractorResult(
+                job_id=job_id,
+                platform="zhihu",
+                content_kind="article",
+                source_url="https://zhuanlan.zhihu.com/p/889900",
+                canonical_url="https://zhuanlan.zhihu.com/p/889900",
+                title="多平台文档归档架构",
+                author="开源作者",
+                published_at="2026-11-30",
+                raw_markdown="核心正文\n\n![架构图](asset://img_01.jpg)",
+                assets=[
+                    AssetItem("img_01.jpg", "asset://img_01.jpg", str(img1), "https://pic1.zhimg.com/v2-demo.jpg", "image", "架构图", bytes_size=200)
+                ],
+                tags=["架构", "MCP"],
+                staging_dir=str(job_dir),
+            )
+            save_job_manifest(ext_res)
+
+            api_calls: List[str] = []
+
+            def mock_handler(request: httpx.Request) -> httpx.Response:
+                u = str(request.url)
+                api_calls.append(f"{request.method} {request.url.host}{request.url.path}")
+                # Notion mocks
+                if "api.notion.com/v1/file_uploads" in u and u.endswith("/send"):
+                    return httpx.Response(200, json={"id": "fup_001", "status": "uploaded"})
+                if u.endswith("api.notion.com/v1/file_uploads"):
+                    return httpx.Response(200, json={"id": "fup_001"})
+                if "api.notion.com/v1/databases/" in u:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": "12345678-90ab-cdef-1234-567890abcdef",
+                            "properties": {
+                                "标题": {"type": "title"},
+                                "来源": {"type": "url"},
+                                "标签": {"type": "multi_select"},
+                            },
+                        },
+                    )
+                if u.endswith("api.notion.com/v1/pages"):
+                    return httpx.Response(200, json={"id": "page_notion_888", "url": "https://www.notion.so/page_notion_888"})
+                if u.endswith("api.notion.com/v1/search"):
+                    return httpx.Response(200, json={"results": [{"id": "db_1", "object": "database", "title": [{"plain_text": "知识库"}], "url": "https://notion.so/db_1"}]})
+
+                # WeCom mocks
+                if "qyapi.weixin.qq.com/cgi-bin/gettoken" in u:
+                    return httpx.Response(200, json={"errcode": 0, "access_token": "wecom_tok_123"})
+                if "wedoc/create_doc" in u:
+                    return httpx.Response(200, json={"errcode": 0, "docid": "wedoc_999", "url": "https://doc.weixin.qq.com/doc/w3_999?scode=keepme"})
+                if "wedoc/image_upload" in u:
+                    return httpx.Response(200, json={"errcode": 0, "url": "https://wework.qpic.cn/wwpic/hosted_01.jpg"})
+                if "wedoc/document/get" in u:
+                    return httpx.Response(200, json={"errcode": 0, "version": 1})
+                if "wedoc/document/batch_update" in u:
+                    return httpx.Response(200, json={"errcode": 0})
+
+                # DingTalk mocks
+                if "api.dingtalk.com/v1.0/oauth2/accessToken" in u:
+                    return httpx.Response(200, json={"accessToken": "dt_tok_123"})
+                if "api.dingtalk.com/v1.0/doc/workspaces/ws_ding_01/docs" in u:
+                    return httpx.Response(200, json={"docKey": "alidoc_777", "url": "https://alidocs.dingtalk.com/i/nodes/alidoc_777"})
+                if "api.dingtalk.com/v1.0/doc/suites/documents/alidoc_777/content" in u:
+                    return httpx.Response(200, json={"success": True})
+                if "api.dingtalk.com/v1.0/doc/workspaces" in u:
+                    return httpx.Response(200, json={"workspaces": [{"workspaceId": "ws_ding_01", "name": "团队知识库"}]})
+
+                return httpx.Response(404, json={"error": f"unhandled {u}"})
+
+            orig_client = httpx.Client
+            transport = httpx.MockTransport(mock_handler)
+
+            def patched_client(*args: Any, **kwargs: Any) -> httpx.Client:
+                kwargs["transport"] = transport
+                return orig_client(*args, **kwargs)
+
+            body_md = (
+                "一句话总结多端知识库同步机制。\n\n"
+                "1. **统一模型** — 一次提取，多端分发。\n\n"
+                "---\n\n"
+                "核心正文详解。\n\n"
+                "![架构图](asset://img_01.jpg)\n"
+            )
+
+            with mock.patch("httpx.Client", side_effect=patched_client):
+                saved = run_save(
+                    job_id=job_id,
+                    title="多平台文档归档架构",
+                    markdown_body=body_md,
+                    home=home,
+                )
+                dests = run_destinations(target="notion,wecom_doc,dingtalk_doc", home=home)
+
+            self.assertTrue(saved["ok"])
+            self.assertEqual(saved["targets"], ["obsidian", "notion", "wecom_doc", "dingtalk_doc"])
+            self.assertTrue(Path(saved["obsidian_path"]).is_file())
+            self.assertEqual(saved["notion_url"], "https://www.notion.so/page_notion_888")
+            self.assertEqual(saved["wecom_url"], "https://doc.weixin.qq.com/doc/w3_999?scode=keepme")
+            self.assertEqual(saved["dingtalk_url"], "https://alidocs.dingtalk.com/i/nodes/alidoc_777")
+            self.assertEqual(len(dests["notion"]["items"]), 1)
+            self.assertEqual(len(dests["dingtalk_doc"]["workspaces"]), 1)
+
+            # Verify ClipLedger persisted remote_urls across all cloud sinks
+            ledger = ClipLedger(home / "ledger.sqlite3")
+            history = ledger.find_existing("https://zhuanlan.zhihu.com/p/889900")
+            self.assertEqual(len(history), 1)
+            self.assertIn("notion", history[0]["remote_urls"])
+            self.assertIn("wecom_doc", history[0]["remote_urls"])
+            self.assertIn("dingtalk_doc", history[0]["remote_urls"])
 
 
 if __name__ == "__main__":

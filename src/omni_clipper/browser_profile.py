@@ -1,8 +1,9 @@
-"""Isolated Playwright persistent profiles for login-gated platforms (zero personal browser cookie access)."""
+"""Isolated Playwright persistent profiles for login-gated platforms (macOS, Windows & Linux)."""
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -73,6 +74,7 @@ def list_profile_statuses(home: Optional[Path] = None) -> Dict[str, Dict[str, An
 
 
 def find_system_chrome() -> Optional[str]:
+    """Locate an installed Chromium-based browser on macOS, Windows (Chrome / pre-installed Edge), or Linux."""
     candidates: List[str] = []
     if sys.platform == "darwin":
         candidates = [
@@ -81,15 +83,30 @@ def find_system_chrome() -> Optional[str]:
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
         ]
     elif sys.platform == "win32":
+        pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+        pfx86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+        local_app = os.environ.get("LOCALAPPDATA", "")
         candidates = [
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            str(Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe"),
+            str(Path(pfx86) / "Google" / "Chrome" / "Application" / "chrome.exe"),
         ]
+        if local_app:
+            candidates.append(str(Path(local_app) / "Google" / "Chrome" / "Application" / "chrome.exe"))
+        # Microsoft Edge is pre-installed on every Windows 10/11 system
+        candidates.extend(
+            [
+                str(Path(pfx86) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+                str(Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+            ]
+        )
+        if local_app:
+            candidates.append(str(Path(local_app) / "Microsoft" / "Edge" / "Application" / "msedge.exe"))
+            candidates.append(str(Path(local_app) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"))
     else:
-        candidates = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+        candidates = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge"]
+
     for c in candidates:
-        if Path(c).is_file():
+        if c and Path(c).is_file():
             return c
     return None
 

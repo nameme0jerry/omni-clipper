@@ -1,4 +1,4 @@
-"""Command-line interface (`omni-clipper` / `oclip`) for setup, login, MCP serving, and scripting."""
+"""Cross-platform CLI (`omni-clipper` / `oclip`) with interactive multi-sink onboarding."""
 
 from __future__ import annotations
 
@@ -12,54 +12,172 @@ from . import __version__
 from .agent_installer import register_all_agents
 from .browser_profile import PLATFORM_LOGIN_URLS, interactive_login
 from .config import (
-    VALID_TARGETS,
+    SINK_LABELS,
+    SUPPORTED_SINKS,
     VALID_VIDEO_MODES,
+    ClipperConfig,
     get_clipper_home,
     infer_default_target,
     load_config,
+    normalize_target_string,
     save_config,
 )
 from .doctor import run_doctor
 from .mcp_server import serve_stdio
 from .models import ClipperError
 from .service import run_config, run_destinations, run_extract, run_save
-from .sinks.feishu_sink import check_feishu_status
+from .sinks import check_feishu_status
 
 
 def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _clean_dragged_path(raw: str) -> str:
+    """Clean folder paths dragged into macOS Terminal or Windows PowerShell/CMD."""
+    s = (raw or "").strip().strip("\"'")
+    if sys.platform != "win32":
+        s = s.replace("\\ ", " ")
+    return s
+
+
+def _interactive_sink_wizard(cfg: ClipperConfig) -> None:
+    """Interactive setup allowing open-source users to pick and configure their preferred sink(s)."""
+    print("\n请选择你希望默认使用的剪藏归档目标（支持单选或多选，如输入 1 或 1,3；直接回车默认 1）：")
+    menu_keys = list(SUPPORTED_SINKS)
+    for idx, k in enumerate(menu_keys, start=1):
+        print(f"  {idx}. {SINK_LABELS[k]} ({k})")
+    try:
+        choice = input("你的选择 [默认 1]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        choice = ""
+
+    selected: List[str] = []
+    if not choice:
+        selected = ["obsidian"]
+    else:
+        for tok in choice.replace("，", ",").split(","):
+            tok = tok.strip()
+            if tok.isdigit() and 1 <= int(tok) <= len(menu_keys):
+                k = menu_keys[int(tok) - 1]
+                if k not in selected:
+                    selected.append(k)
+            else:
+                try:
+                    for k in normalize_target_string(tok).split(","):
+                        if k not in selected:
+                            selected.append(k)
+                except ValueError:
+                    pass
+    if not selected:
+        selected = ["obsidian"]
+
+    cfg.default_target = ",".join(selected)
+
+    try:
+        if "obsidian" in selected and not cfg.obsidian_root:
+            raw_obs = input("请输入本地 Obsidian 剪藏目录路径（支持直接拖入文件夹，回车可跳过稍后配置）: ").strip()
+            if raw_obs:
+                cfg.obsidian_root = str(Path(_clean_dragged_path(raw_obs)).expanduser())
+
+        if "notion" in selected and not cfg.notion_api_key:
+            nk = input("请输入 Notion Integration Secret (ntn_...，回车可跳过稍后配置): ").strip()
+            if nk:
+                cfg.notion_api_key = nk
+            np_id = input("请输入默认 Notion 父页面或数据库链接/ID（回车可自动探测或稍后配置）: ").strip()
+            if np_id:
+                cfg.notion_default_parent_id = np_id
+
+        if "wecom_doc" in selected and not cfg.wecom_corp_id:
+            cid = input("请输入企业微信 CorpID（回车可跳过稍后配置）: ").strip()
+            if cid:
+                cfg.wecom_corp_id = cid
+            csec = input("请输入企业微信自建应用 Secret（需开启微文档权限，回车可跳过）: ").strip()
+            if csec:
+                cfg.wecom_corp_secret = csec
+            cusr = input("请输入你的企业微信 UserID（用于自动授予新建文档管理员权限，回车可跳过）: ").strip()
+            if cusr:
+                cfg.wecom_admin_users = cusr
+
+        if "dingtalk_doc" in selected and not cfg.dingtalk_app_key:
+            dak = input("请输入钉钉开放平台 AppKey（回车可跳过稍后配置）: ").strip()
+            if dak:
+                cfg.dingtalk_app_key = dak
+            dsk = input("请输入钉钉开放平台 AppSecret（回车可跳过）: ").strip()
+            if dsk:
+                cfg.dingtalk_app_secret = dsk
+            dop = input("请输入钉钉操作人 unionId（回车可跳过）: ").strip()
+            if dop:
+                cfg.dingtalk_operator_id = dop
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def _has_explicit_sink_flags(args: argparse.Namespace) -> bool:
+    return any(
+        getattr(args, attr, None) is not None
+        for attr in (
+            "obsidian_root",
+            "default_target",
+            "feishu_space_id",
+            "feishu_parent_token",
+            "notion_api_key",
+            "notion_parent_id",
+            "wecom_corp_id",
+            "wecom_corp_secret",
+            "dingtalk_app_key",
+            "dingtalk_app_secret",
+        )
+    )
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     home = get_clipper_home()
+    cfg_exists = (home / "config.json").exists()
     cfg = load_config(home)
     feishu_info = check_feishu_status()
 
     if not args.uninstall:
         if args.obsidian_root is not None:
-            cfg.obsidian_root = str(Path(args.obsidian_root).expanduser())
-        elif not cfg.obsidian_root and not args.json and sys.stdin.isatty():
-            try:
-                raw_path = input(
-                    "请输入你的本地 Obsidian 剪藏目录路径（支持直接拖入文件夹，直接回车可跳过稍后配置）: "
-                ).strip()
-            except (EOFError, KeyboardInterrupt):
-                raw_path = ""
-            if raw_path:
-                # Handle Finder drag-and-drop quotes and shell-escaped spaces
-                cleaned = raw_path.strip("\"'").replace("\\ ", " ")
-                cfg.obsidian_root = str(Path(cleaned).expanduser())
+            cfg.obsidian_root = str(Path(_clean_dragged_path(args.obsidian_root)).expanduser())
         if args.default_video_mode:
             cfg.default_video_mode = args.default_video_mode
         if args.feishu_space_id is not None:
             cfg.feishu_default_space_id = args.feishu_space_id
         if args.feishu_parent_token is not None:
             cfg.feishu_default_parent_token = args.feishu_parent_token
+        if args.notion_api_key is not None:
+            cfg.notion_api_key = args.notion_api_key
+        if args.notion_parent_id is not None:
+            cfg.notion_default_parent_id = args.notion_parent_id
+        if args.wecom_corp_id is not None:
+            cfg.wecom_corp_id = args.wecom_corp_id
+        if args.wecom_corp_secret is not None:
+            cfg.wecom_corp_secret = args.wecom_corp_secret
+        if args.wecom_admin_users is not None:
+            cfg.wecom_admin_users = args.wecom_admin_users
+        if args.dingtalk_app_key is not None:
+            cfg.dingtalk_app_key = args.dingtalk_app_key
+        if args.dingtalk_app_secret is not None:
+            cfg.dingtalk_app_secret = args.dingtalk_app_secret
+        if args.dingtalk_operator_id is not None:
+            cfg.dingtalk_operator_id = args.dingtalk_operator_id
 
         if args.default_target:
-            cfg.default_target = args.default_target
-        elif not (home / "config.json").exists():
-            cfg.default_target = infer_default_target(cfg.obsidian_root, bool(feishu_info.get("authenticated")))
+            try:
+                cfg.default_target = normalize_target_string(args.default_target)
+            except ValueError as exc:
+                raise ClipperError("invalid_target", str(exc)) from exc
+        elif not cfg_exists and not _has_explicit_sink_flags(args) and not args.json and sys.stdin.isatty():
+            _interactive_sink_wizard(cfg)
+        elif not cfg_exists:
+            cfg.default_target = infer_default_target(
+                cfg.obsidian_root,
+                bool(feishu_info.get("authenticated")),
+                notion_ready=bool(cfg.resolved_notion_api_key()),
+                wecom_ready=all(cfg.resolved_wecom_credentials()),
+                dingtalk_ready=all(cfg.resolved_dingtalk_credentials()),
+            )
 
         cfg_file = save_config(cfg, home)
     else:
@@ -75,7 +193,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "ok": True,
         "mode": "uninstall" if args.uninstall else "install",
         "config_file": str(cfg_file),
-        "config": cfg.to_dict(),
+        "config": cfg.to_masked_dict(),
         "agents": [r.to_dict() for r in agent_results],
     }
 
@@ -86,10 +204,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
     title_verb = "卸载清理完成" if args.uninstall else "初始化与全机 Agent 注册完成"
     print(f"OmniClipper v{__version__} · {title_verb}")
     if not args.uninstall:
-        print(f"  配置文件: {cfg_file}")
-        print(f"  默认落点: {cfg.default_target} (音视频默认模式: {cfg.default_video_mode})")
-        print(f"  Obsidian: {cfg.obsidian_root or '(未设置，可用 --obsidian-root 指定)'}")
-        print(f"  飞书状态: {'已登录就绪' if feishu_info.get('authenticated') else ('已安装未登录' if feishu_info.get('installed') else '未安装 lark-cli')}")
+        print(f"  配置文件  : {cfg_file}")
+        print(f"  默认归档端: {cfg.default_target} (支持自由切换: {', '.join(SUPPORTED_SINKS)})")
+        print(f"  音视频模式: {cfg.default_video_mode}")
+        if cfg.obsidian_root:
+            print(f"  Obsidian  : {cfg.obsidian_root}")
     print("\nAgent 注册结果:")
     for item in agent_results:
         badge = {
@@ -121,15 +240,26 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     eng = report["engines"]
     sinks = report["sinks"]
     print(f"OmniClipper Doctor v{__version__} ({sys_info['os']}/{sys_info['arch']}, Python {sys_info['python_version']})")
+    print(f"  默认归档目标    : {report['config']['default_target']}")
     print(f"  OCR 引擎        : {eng['ocr_description']}")
-    print(f"  MLX Whisper     : {eng['mlx_whisper'] or '未安装 (自动回退 faster-whisper)'}")
-    print(f"  Faster-Whisper  : {'已就绪' if eng['faster_whisper'] else '未安装'}")
+    if sys_info["apple_silicon"]:
+        print(f"  MLX Whisper     : {eng['mlx_whisper'] or '未安装 (自动回退 faster-whisper)'}")
+    print(
+        f"  Faster-Whisper  : {'已就绪 (' + str(eng['faster_whisper_device']) + ')' if eng['faster_whisper'] else '未安装'}"
+    )
     print(f"  yt-dlp / ffmpeg : {eng['yt_dlp'] or '缺失'} / {eng['ffmpeg'] or '缺失'}")
     print(f"  Playwright      : {'已安装' if eng['playwright'] else '未安装'} (系统浏览器兜底: {eng['system_browser_fallback'] or '无'})")
+    print("  五大归档端状态  :")
     obs = sinks["obsidian"]
-    print(f"  Obsidian 目录   : {obs['path'] or '未配置'} (存在={obs['exists']}, 可写={obs['writable']})")
+    print(f"    - obsidian     : {obs['path'] or '未配置'} (存在={obs['exists']}, 可写={obs['writable']})")
     fs = sinks["feishu"]
-    print(f"  飞书 lark-cli   : {fs['binary'] or '未安装'} (已授权={fs['authenticated']})")
+    print(f"    - feishu       : {fs['binary'] or '未安装 lark-cli'} (已授权={fs['authenticated']})")
+    nt = sinks["notion"]
+    print(f"    - notion       : 已配置={nt['configured']}, 已授权={nt['authenticated']}")
+    wc = sinks["wecom_doc"]
+    print(f"    - wecom_doc    : 已配置={wc['configured']}, 已授权={wc['authenticated']}")
+    dt = sinks["dingtalk_doc"]
+    print(f"    - dingtalk_doc : 已配置={dt['configured']}, 已授权={dt['authenticated']}")
     print("  隔离登录会话    :")
     for plat, pinfo in report["isolated_profiles"].items():
         status_txt = f"已授权 ({pinfo['updated_at']})" if pinfo["authorized"] else "未登录 (按需运行 omni-clipper login " + plat + ")"
@@ -164,6 +294,10 @@ def _cmd_destinations(args: argparse.Namespace) -> int:
         target=args.target,
         feishu_space_id=args.feishu_space_id,
         feishu_parent_token=args.feishu_parent_token,
+        notion_query=args.notion_query,
+        wecom_space_id=args.wecom_space_id,
+        dingtalk_workspace_id=args.dingtalk_workspace_id,
+        dingtalk_parent_node_id=args.dingtalk_parent_node_id,
         obsidian_max_depth=args.obsidian_max_depth,
         check_url=args.check_url,
     )
@@ -194,6 +328,11 @@ def _cmd_save(args: argparse.Namespace) -> int:
         tags=tags,
         feishu_space_id=args.feishu_space_id,
         feishu_parent_token=args.feishu_parent_token,
+        notion_parent_id=args.notion_parent_id,
+        wecom_space_id=args.wecom_space_id,
+        wecom_father_id=args.wecom_father_id,
+        dingtalk_workspace_id=args.dingtalk_workspace_id,
+        dingtalk_parent_node_id=args.dingtalk_parent_node_id,
         allow_missing_assets=args.allow_missing_assets,
         allow_duplicate=not args.no_duplicate,
         overwrite=args.overwrite,
@@ -212,6 +351,18 @@ def _cmd_config(args: argparse.Namespace) -> int:
         default_whisper_backend=args.default_whisper_backend,
         feishu_default_space_id=args.feishu_space_id,
         feishu_default_parent_token=args.feishu_parent_token,
+        notion_api_key=args.notion_api_key,
+        notion_default_parent_id=args.notion_parent_id,
+        wecom_corp_id=args.wecom_corp_id,
+        wecom_corp_secret=args.wecom_corp_secret,
+        wecom_default_space_id=args.wecom_space_id,
+        wecom_default_father_id=args.wecom_father_id,
+        wecom_admin_users=args.wecom_admin_users,
+        dingtalk_app_key=args.dingtalk_app_key,
+        dingtalk_app_secret=args.dingtalk_app_secret,
+        dingtalk_operator_id=args.dingtalk_operator_id,
+        dingtalk_default_workspace_id=args.dingtalk_workspace_id,
+        dingtalk_default_parent_node_id=args.dingtalk_parent_node_id,
     )
     _print_json(res)
     return 0
@@ -220,18 +371,26 @@ def _cmd_config(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="omni-clipper",
-        description="OmniClipper: 全平台内容提取、100% 逐字稿门禁校验与 Obsidian / 飞书双知识库归档引擎（CLI + MCP）",
+        description="OmniClipper: 跨平台（macOS & Windows）全网内容提取、100% 逐字稿校验与多端知识库（Obsidian/飞书/Notion/企业微信文档/钉钉文档）归档引擎",
     )
     parser.add_argument("--version", action="version", version=f"omni-clipper {__version__}")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     # init
-    p_init = sub.add_parser("init", help="初始化用户配置并安全注册到本机所有 AI Agent（Antigravity / DeepSeek Harness / WorkBuddy / Claude / Cursor / Codex）")
-    p_init.add_argument("--obsidian-root", help="设置默认 Obsidian 剪藏目录路径")
-    p_init.add_argument("--default-target", choices=VALID_TARGETS, help="设置默认归档目标（obsidian / feishu / both）")
+    p_init = sub.add_parser("init", help="交互式选择默认归档目标并安全注册到本机所有 AI Agent")
+    p_init.add_argument("--default-target", help="默认归档端（obsidian / feishu / notion / wecom_doc / dingtalk_doc，支持逗号多选）")
     p_init.add_argument("--default-video-mode", choices=VALID_VIDEO_MODES, help="设置音视频默认剪藏模式")
+    p_init.add_argument("--obsidian-root", help="设置默认 Obsidian 剪藏目录路径")
     p_init.add_argument("--feishu-space-id", help="设置默认飞书知识空间 space_id")
-    p_init.add_argument("--feishu-parent-token", help="设置默认飞书知识库父节点 token")
+    p_init.add_argument("--feishu-parent-token", help="设置默认飞书父节点 token")
+    p_init.add_argument("--notion-api-key", help="设置 Notion Integration Secret")
+    p_init.add_argument("--notion-parent-id", help="设置默认 Notion 父页面或数据库链接/ID")
+    p_init.add_argument("--wecom-corp-id", help="设置企业微信 CorpID")
+    p_init.add_argument("--wecom-corp-secret", help="设置企业微信应用 Secret")
+    p_init.add_argument("--wecom-admin-users", help="设置企业微信文档默认管理员 UserID（逗号分隔）")
+    p_init.add_argument("--dingtalk-app-key", help="设置钉钉应用 AppKey")
+    p_init.add_argument("--dingtalk-app-secret", help="设置钉钉应用 AppSecret")
+    p_init.add_argument("--dingtalk-operator-id", help="设置钉钉操作人 unionId")
     p_init.add_argument("--bin-path", help="显式指定写入 MCP 配置的可执行文件路径")
     p_init.add_argument("--uninstall", action="store_true", help="从所有已注册的 Agent 配置中无损移除 omni-clipper")
     p_init.add_argument("--include-undetected", action="store_true", help="即使未检测到某 Agent 目录也强制生成配置")
@@ -243,7 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.set_defaults(func=lambda _args: serve_stdio())
 
     # doctor
-    p_doc = sub.add_parser("doctor", help="检查本地 OCR、Whisper 硬件加速、隔离登录会话及双知识库就绪状态")
+    p_doc = sub.add_parser("doctor", help="检查跨平台 OCR、Whisper 加速、隔离登录会话及五大归档端就绪状态")
     p_doc.add_argument("--json", action="store_true", help="以 JSON 格式输出诊断结果")
     p_doc.set_defaults(func=_cmd_doctor)
 
@@ -263,42 +422,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.set_defaults(func=_cmd_extract)
 
     # destinations
-    p_dest = sub.add_parser("destinations", help="列出 Obsidian 目录树与飞书知识空间/节点")
-    p_dest.add_argument("--target", default="all", choices=["all", "obsidian", "feishu", "both"])
-    p_dest.add_argument("--feishu-space-id", help="指定飞书知识空间 space_id 查看其下节点")
-    p_dest.add_argument("--feishu-parent-token", help="指定飞书父节点 token")
+    p_dest = sub.add_parser("destinations", help="列出 Obsidian / 飞书 / Notion / 企业微信文档 / 钉钉知识库可用目录节点")
+    p_dest.add_argument("--target", default="all", help="目标归档端（默认 all；可选 obsidian / feishu / notion / wecom_doc / dingtalk_doc）")
+    p_dest.add_argument("--feishu-space-id")
+    p_dest.add_argument("--feishu-parent-token")
+    p_dest.add_argument("--notion-query")
+    p_dest.add_argument("--wecom-space-id")
+    p_dest.add_argument("--dingtalk-workspace-id")
+    p_dest.add_argument("--dingtalk-parent-node-id")
     p_dest.add_argument("--obsidian-max-depth", type=int, default=2)
     p_dest.add_argument("--check-url", help="顺带检查 URL 是否已剪藏过")
     p_dest.set_defaults(func=_cmd_destinations)
 
     # save
-    p_save = sub.add_parser("save", help="校验 Markdown 并归档至 Obsidian 和/或飞书知识库")
+    p_save = sub.add_parser("save", help="校验 Markdown 并归档至用户选择的一个或多个目标知识库")
     p_save.add_argument("--job-id", required=True, help="extract 阶段生成的 job_id")
     p_save.add_argument("--title", required=True, help="笔记标题")
     p_save.add_argument("--body-file", required=True, help="待保存的 Markdown 文件路径（传 - 从 stdin 读取）")
-    p_save.add_argument("--target", choices=VALID_TARGETS, help="归档目标（省略则使用默认配置）")
+    p_save.add_argument("--target", help="归档目标（obsidian / feishu / notion / wecom_doc / dingtalk_doc，支持逗号多选）")
     p_save.add_argument("--content-mode", choices=["article", "summary_and_transcript", "summary_only"])
     p_save.add_argument("--append-source-transcript", action="store_true", help="自动拼接 100% 源逐字稿到文末")
     p_save.add_argument("--revisions-file", help="可选：逐字稿修正/翻译 JSON 数组文件")
     p_save.add_argument("--obsidian-subfolder", help="Obsidian 子目录")
     p_save.add_argument("--tags", help="逗号分隔的标签列表")
-    p_save.add_argument("--feishu-space-id", help="飞书目标知识空间 space_id")
-    p_save.add_argument("--feishu-parent-token", help="飞书目标父节点 token")
+    p_save.add_argument("--feishu-space-id")
+    p_save.add_argument("--feishu-parent-token")
+    p_save.add_argument("--notion-parent-id")
+    p_save.add_argument("--wecom-space-id")
+    p_save.add_argument("--wecom-father-id")
+    p_save.add_argument("--dingtalk-workspace-id")
+    p_save.add_argument("--dingtalk-parent-node-id")
     p_save.add_argument("--allow-missing-assets", action="store_true")
     p_save.add_argument("--no-duplicate", action="store_true", help="若历史账本已剪藏过则拒绝重复写入")
     p_save.add_argument("--overwrite", action="store_true", help="覆盖同名 Obsidian 文件")
     p_save.set_defaults(func=_cmd_save)
 
     # config
-    p_cfg = sub.add_parser("config", help="查看或修改 ~/.omni-clipper/config.json")
+    p_cfg = sub.add_parser("config", help="查看或修改 ~/.omni-clipper/config.json 多端偏好配置")
     p_cfg.add_argument("action", nargs="?", default="get", choices=["get", "set"])
-    p_cfg.add_argument("--obsidian-root", help="Obsidian 根目录")
-    p_cfg.add_argument("--default-target", choices=VALID_TARGETS)
+    p_cfg.add_argument("--default-target", help="默认归档目标（支持单选或逗号组合如 obsidian,notion）")
     p_cfg.add_argument("--default-video-mode", choices=VALID_VIDEO_MODES)
     p_cfg.add_argument("--default-whisper-model")
     p_cfg.add_argument("--default-whisper-backend", choices=["auto", "mlx", "faster-whisper"])
+    p_cfg.add_argument("--obsidian-root")
     p_cfg.add_argument("--feishu-space-id")
     p_cfg.add_argument("--feishu-parent-token")
+    p_cfg.add_argument("--notion-api-key")
+    p_cfg.add_argument("--notion-parent-id")
+    p_cfg.add_argument("--wecom-corp-id")
+    p_cfg.add_argument("--wecom-corp-secret")
+    p_cfg.add_argument("--wecom-space-id")
+    p_cfg.add_argument("--wecom-father-id")
+    p_cfg.add_argument("--wecom-admin-users")
+    p_cfg.add_argument("--dingtalk-app-key")
+    p_cfg.add_argument("--dingtalk-app-secret")
+    p_cfg.add_argument("--dingtalk-operator-id")
+    p_cfg.add_argument("--dingtalk-workspace-id")
+    p_cfg.add_argument("--dingtalk-parent-node-id")
     p_cfg.set_defaults(func=_cmd_config)
 
     return parser

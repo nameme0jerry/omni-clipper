@@ -6,18 +6,31 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .config import (
-    VALID_TARGETS,
+    SINK_LABELS,
+    SUPPORTED_SINKS,
     VALID_VIDEO_MODES,
-    ClipperConfig,
     config_path,
     get_clipper_home,
     load_config,
+    normalize_target_string,
+    parse_target_sinks,
     save_config,
 )
 from .ledger import ClipLedger
 from .models import ClipperError, SaveResult
 from .router import extract_source
-from .sinks import list_feishu_destinations, list_obsidian_destinations, save_to_feishu, save_to_obsidian
+from .sinks import (
+    list_dingtalk_destinations,
+    list_feishu_destinations,
+    list_notion_destinations,
+    list_obsidian_destinations,
+    list_wecom_destinations,
+    save_to_dingtalk,
+    save_to_feishu,
+    save_to_notion,
+    save_to_obsidian,
+    save_to_wecom,
+)
 from .staging import cleanup_job_media, load_job_manifest
 from .verifier import verify_and_finalize_media_markdown, verify_article_markdown
 
@@ -54,7 +67,6 @@ def run_extract(
 
     existing = ledger.find_existing(source, res.canonical_url)
 
-    # Number segments 1..N explicitly so Agents can construct 1-based `revisions` effortlessly
     transcript_view: Optional[Dict[str, Any]] = None
     if res.transcript is not None:
         indexed_segments = [
@@ -98,7 +110,7 @@ def run_extract(
                 "纯净原文正文（严禁缩写改写原意；语义去除文末关注点赞广告杂讯；必须 100% 保留所有 `![...](asset://img_XX.ext)` 插图占位符）",
             ],
             "ocr_note": (
-                "assets 中已包含离线 OCR 识别出的卡片文字 `ocr_text`，请合入对应图片下方。"
+                "assets 中已包含离线 OCR 识别出的卡片文字 `ocr_text`（macOS Apple Vision / Windows Media OCR / RapidOCR），请合入对应图片下方。"
                 if res.ocr_status == "completed_local"
                 else (
                     "当前环境未启用本地原生 OCR，请直接用多模态读图能力读取 assets[].local_path 提取卡片文字。"
@@ -127,6 +139,7 @@ def run_extract(
         "existing_clips": existing,
         "duplicate_detected": bool(existing),
         "default_target": cfg.default_target,
+        "supported_targets": list(SUPPORTED_SINKS),
         "formatting_guide": guide,
     }
 
@@ -136,29 +149,69 @@ def run_destinations(
     target: str = "all",
     feishu_space_id: Optional[str] = None,
     feishu_parent_token: Optional[str] = None,
+    notion_query: Optional[str] = None,
+    wecom_space_id: Optional[str] = None,
+    dingtalk_workspace_id: Optional[str] = None,
+    dingtalk_parent_node_id: Optional[str] = None,
     obsidian_max_depth: int = 2,
     check_url: Optional[str] = None,
     home: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Query available Obsidian folders, Feishu Wiki spaces/nodes, and optional URL history."""
+    """Query available folders/spaces/pages across Obsidian, Feishu, Notion, WeCom Docs, and DingTalk Docs."""
     base_home = home or get_clipper_home()
     cfg = load_config(base_home)
-    tgt = (target or "all").strip().lower()
+    raw_tgt = (target or "all").strip().lower()
+
+    if raw_tgt == "all":
+        requested = list(SUPPORTED_SINKS)
+        strict_single = False
+    else:
+        try:
+            requested = parse_target_sinks(raw_tgt, fallback=cfg.default_target)
+        except ValueError as exc:
+            raise ClipperError("invalid_target", str(exc)) from exc
+        strict_single = len(requested) == 1
+
     out: Dict[str, Any] = {
         "ok": True,
         "default_target": cfg.default_target,
+        "supported_sinks": SINK_LABELS,
     }
 
-    if tgt in ("all", "both", "obsidian"):
+    if "obsidian" in requested:
         out["obsidian"] = list_obsidian_destinations(cfg, max_depth=obsidian_max_depth)
 
-    if tgt in ("all", "both", "feishu"):
+    def _safe_cloud_query(sink_key: str, fn: Any) -> None:
         try:
-            out["feishu"] = list_feishu_destinations(space_id=feishu_space_id, parent_token=feishu_parent_token)
+            out[sink_key] = fn()
         except ClipperError as exc:
-            if tgt == "feishu":
+            if strict_single:
                 raise
-            out["feishu"] = {"available": False, "error": exc.message, "error_code": exc.code, "next_actions": exc.next_actions}
+            out[sink_key] = {
+                "available": False,
+                "error_code": exc.code,
+                "error": exc.message,
+                "next_actions": exc.next_actions,
+            }
+
+    if "feishu" in requested:
+        _safe_cloud_query(
+            "feishu",
+            lambda: list_feishu_destinations(space_id=feishu_space_id, parent_token=feishu_parent_token),
+        )
+    if "notion" in requested:
+        _safe_cloud_query("notion", lambda: list_notion_destinations(cfg, query=notion_query))
+    if "wecom_doc" in requested:
+        _safe_cloud_query("wecom_doc", lambda: list_wecom_destinations(cfg, space_id=wecom_space_id))
+    if "dingtalk_doc" in requested:
+        _safe_cloud_query(
+            "dingtalk_doc",
+            lambda: list_dingtalk_destinations(
+                cfg,
+                workspace_id=dingtalk_workspace_id,
+                parent_node_id=dingtalk_parent_node_id,
+            ),
+        )
 
     if check_url and check_url.strip():
         ledger = ClipLedger(base_home / "ledger.sqlite3")
@@ -181,22 +234,31 @@ def run_save(
     frontmatter: Optional[Dict[str, Any]] = None,
     feishu_space_id: Optional[str] = None,
     feishu_parent_token: Optional[str] = None,
+    notion_parent_id: Optional[str] = None,
+    wecom_space_id: Optional[str] = None,
+    wecom_father_id: Optional[str] = None,
+    dingtalk_workspace_id: Optional[str] = None,
+    dingtalk_parent_node_id: Optional[str] = None,
     allow_missing_assets: bool = False,
     allow_duplicate: bool = True,
     overwrite: bool = False,
     home: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Verify Markdown against staging manifest, write to Obsidian and/or Feishu, and record in SQLite ledger."""
+    """
+    Verify Markdown against staging manifest, archive to user-selected sink(s)
+    (`obsidian` / `feishu` / `notion` / `wecom_doc` / `dingtalk_doc` or any comma-separated combination),
+    and record in SQLite ledger.
+    """
     base_home = home or get_clipper_home()
     cfg = load_config(base_home)
     result = load_job_manifest(job_id, base_home)
 
-    resolved_target = (target or cfg.default_target or "obsidian").strip().lower()
-    if resolved_target not in VALID_TARGETS:
-        raise ClipperError(
-            "invalid_target",
-            f"不支持的归档目标 target={resolved_target!r}，可选：obsidian / feishu / both。",
-        )
+    try:
+        sinks = parse_target_sinks(target, fallback=cfg.default_target or "obsidian")
+    except ValueError as exc:
+        raise ClipperError("invalid_target", str(exc)) from exc
+
+    resolved_target_str = ",".join(sinks)
 
     ledger = ClipLedger(base_home / "ledger.sqlite3")
     existing = ledger.find_existing(result.source_url, result.canonical_url)
@@ -238,14 +300,17 @@ def run_save(
     save_outcome = SaveResult(
         ok=True,
         job_id=job_id,
-        target=resolved_target,
+        target=resolved_target_str,
+        targets=sinks,
         verification=verification,
         warnings=list(result.warnings),
     )
     if existing:
         save_outcome.warnings.append(f"提示：该链接此前已有 {len(existing)} 条历史剪藏记录。")
 
-    if resolved_target in ("obsidian", "both"):
+    remote_urls: Dict[str, str] = {}
+
+    if "obsidian" in sinks:
         obs_path, obs_assets = save_to_obsidian(
             result,
             verified_md,
@@ -258,8 +323,9 @@ def run_save(
         )
         save_outcome.obsidian_path = obs_path
         save_outcome.obsidian_assets_saved = obs_assets
+        save_outcome.sink_results["obsidian"] = {"path": obs_path, "assets_saved": obs_assets}
 
-    if resolved_target in ("feishu", "both"):
+    if "feishu" in sinks:
         node_tok, doc_id, doc_url = save_to_feishu(
             result,
             verified_md,
@@ -271,6 +337,54 @@ def run_save(
         save_outcome.feishu_node_token = node_tok
         save_outcome.feishu_doc_id = doc_id
         save_outcome.feishu_url = doc_url
+        save_outcome.sink_results["feishu"] = {"node_token": node_tok, "doc_id": doc_id, "url": doc_url}
+        if doc_url:
+            remote_urls["feishu"] = doc_url
+
+    if "notion" in sinks:
+        n_page_id, n_url = save_to_notion(
+            result,
+            verified_md,
+            title=clean_title,
+            cfg=cfg,
+            notion_parent_id=notion_parent_id,
+            tags=tags,
+        )
+        save_outcome.notion_page_id = n_page_id
+        save_outcome.notion_url = n_url
+        save_outcome.sink_results["notion"] = {"page_id": n_page_id, "url": n_url}
+        if n_url:
+            remote_urls["notion"] = n_url
+
+    if "wecom_doc" in sinks:
+        w_doc_id, w_url = save_to_wecom(
+            result,
+            verified_md,
+            title=clean_title,
+            cfg=cfg,
+            wecom_space_id=wecom_space_id,
+            wecom_father_id=wecom_father_id,
+        )
+        save_outcome.wecom_doc_id = w_doc_id
+        save_outcome.wecom_url = w_url
+        save_outcome.sink_results["wecom_doc"] = {"doc_id": w_doc_id, "url": w_url}
+        if w_url:
+            remote_urls["wecom_doc"] = w_url
+
+    if "dingtalk_doc" in sinks:
+        dt_doc_id, dt_url = save_to_dingtalk(
+            result,
+            verified_md,
+            title=clean_title,
+            cfg=cfg,
+            dingtalk_workspace_id=dingtalk_workspace_id,
+            dingtalk_parent_node_id=dingtalk_parent_node_id,
+        )
+        save_outcome.dingtalk_doc_id = dt_doc_id
+        save_outcome.dingtalk_url = dt_url
+        save_outcome.sink_results["dingtalk_doc"] = {"doc_id": dt_doc_id, "url": dt_url}
+        if dt_url:
+            remote_urls["dingtalk_doc"] = dt_url
 
     ledger.record(
         original_source=result.source_url,
@@ -278,10 +392,11 @@ def run_save(
         platform=result.platform,
         content_kind=result.content_kind,
         title=clean_title,
-        target=resolved_target,
+        target=resolved_target_str,
         obsidian_path=save_outcome.obsidian_path,
         feishu_url=save_outcome.feishu_url,
         feishu_node_token=save_outcome.feishu_node_token,
+        remote_urls=remote_urls or None,
     )
 
     if result.staging_dir:
@@ -301,9 +416,21 @@ def run_config(
     default_whisper_backend: Optional[str] = None,
     feishu_default_space_id: Optional[str] = None,
     feishu_default_parent_token: Optional[str] = None,
+    notion_api_key: Optional[str] = None,
+    notion_default_parent_id: Optional[str] = None,
+    wecom_corp_id: Optional[str] = None,
+    wecom_corp_secret: Optional[str] = None,
+    wecom_default_space_id: Optional[str] = None,
+    wecom_default_father_id: Optional[str] = None,
+    wecom_admin_users: Optional[str] = None,
+    dingtalk_app_key: Optional[str] = None,
+    dingtalk_app_secret: Optional[str] = None,
+    dingtalk_operator_id: Optional[str] = None,
+    dingtalk_default_workspace_id: Optional[str] = None,
+    dingtalk_default_parent_node_id: Optional[str] = None,
     home: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Read or update ~/.omni-clipper/config.json."""
+    """Read or update ~/.omni-clipper/config.json (masking secret keys in returned output)."""
     base_home = home or get_clipper_home()
     cfg = load_config(base_home)
     act = (action or "get").strip().lower()
@@ -312,11 +439,18 @@ def run_config(
         return {
             "ok": True,
             "config_file": str(config_path(base_home)),
-            "config": cfg.to_dict(),
+            "supported_sinks": SINK_LABELS,
+            "config": cfg.to_masked_dict(),
         }
 
     if act != "set":
         raise ClipperError("invalid_config_action", f"action 仅支持 get 或 set，收到：{action!r}")
+
+    if default_target is not None:
+        try:
+            default_target = normalize_target_string(default_target)
+        except ValueError as exc:
+            raise ClipperError("invalid_config_value", str(exc)) from exc
 
     updates = {
         "obsidian_root": obsidian_root,
@@ -327,6 +461,18 @@ def run_config(
         "default_whisper_backend": default_whisper_backend,
         "feishu_default_space_id": feishu_default_space_id,
         "feishu_default_parent_token": feishu_default_parent_token,
+        "notion_api_key": notion_api_key,
+        "notion_default_parent_id": notion_default_parent_id,
+        "wecom_corp_id": wecom_corp_id,
+        "wecom_corp_secret": wecom_corp_secret,
+        "wecom_default_space_id": wecom_default_space_id,
+        "wecom_default_father_id": wecom_default_father_id,
+        "wecom_admin_users": wecom_admin_users,
+        "dingtalk_app_key": dingtalk_app_key,
+        "dingtalk_app_secret": dingtalk_app_secret,
+        "dingtalk_operator_id": dingtalk_operator_id,
+        "dingtalk_default_workspace_id": dingtalk_default_workspace_id,
+        "dingtalk_default_parent_node_id": dingtalk_default_parent_node_id,
     }
     changed = []
     for k, v in updates.items():
@@ -343,5 +489,5 @@ def run_config(
         "ok": True,
         "updated_fields": changed,
         "config_file": str(saved_path),
-        "config": cfg.to_dict(),
+        "config": cfg.to_masked_dict(),
     }
